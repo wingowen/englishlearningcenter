@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { AnnotatedText } from '../components/AnnotatedText'
 import { cleanSelection, findLocal } from '../lib/annotate'
 import { speak, stopSpeaking } from '../lib/tts'
+import { LOCAL_ONLY_HINT, isLocal } from '../lib/env'
 import type { Article, VocabEntry } from '../types'
 
 interface Props {
@@ -100,7 +101,7 @@ export function Reading({ article, index, onIndex, onBack, onWord, onPractice }:
           <b>段落朗读</b>
           <span>{playing ? '正在朗读…' : `系统语音 · ${para.text.split(' ').length} 词`}</span>
         </div>
-        <span className="regen" onClick={() => say('整段音频生成需要接入模型，暂用系统语音。')}>
+        <span className="regen" onClick={() => say(isLocal ? '整段音频生成需要接入模型，暂用系统语音。' : LOCAL_ONLY_HINT)}>
           重新生成
         </span>
       </div>
@@ -122,7 +123,7 @@ export function Reading({ article, index, onIndex, onBack, onWord, onPractice }:
         <div className="card tr-card">
           <div className="hd">
             <b>逐句精翻</b>
-            <button onClick={() => say('重新生成单段翻译需要接入模型。')}>刷新 ↻</button>
+            <button onClick={() => say(isLocal ? '重新生成单段翻译需要接入模型。' : LOCAL_ONLY_HINT)}>刷新 ↻</button>
           </div>
           {sentences.length > 0 ? (
             <>
@@ -189,8 +190,8 @@ export function Reading({ article, index, onIndex, onBack, onWord, onPractice }:
         <div className="sel-bar">
           <span className="q">{sel}</span>
           <button onClick={lookup}>查词</button>
-          <button onClick={() => say('添加词条需要接入模型。')}>添加词条</button>
-          <button onClick={() => say('划词翻译需要接入模型。')}>翻译</button>
+          <button onClick={() => say(isLocal ? '添加词条需要接入模型。' : LOCAL_ONLY_HINT)}>添加词条</button>
+          <button onClick={() => say(isLocal ? '划词翻译需要接入模型。' : LOCAL_ONLY_HINT)}>翻译</button>
         </div>
       )}
     </div>

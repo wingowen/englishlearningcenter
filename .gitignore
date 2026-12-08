@@ -8,3 +8,4 @@ src/data/corpus.backup.json
 
 .venv-asr/
 scripts/.cache/
+!.env.example

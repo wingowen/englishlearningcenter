@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { DEFAULT_AI, clearAIConfig, getAIConfig, pingAI, saveAIConfig, type AIConfig } from '../lib/ai'
+import { APP_ENV, isLocal } from '../lib/env'
 
 export function Settings({ onBack }: { onBack: () => void }) {
   const [cfg, setCfg] = useState<AIConfig>(DEFAULT_AI)
@@ -42,7 +43,7 @@ export function Settings({ onBack }: { onBack: () => void }) {
         </button>
         <div className="tt">
           <b>模型接入</b>
-          <span>配好后，划词生成、重新生成才会真正可用</span>
+          <span>{isLocal ? '本地模式 · 允许本地资源处理' : '线上静态版 · 仅浏览器内处理'}</span>
         </div>
       </div>
 
@@ -96,6 +97,18 @@ export function Settings({ onBack }: { onBack: () => void }) {
       </div>
 
       {msg && <div className={msg.ok ? 'st-ok' : 'st-err'}>{msg.text}</div>}
+
+      <div className="hx-head">
+        <span>运行环境</span>
+        <span className="hx-head-r">env={APP_ENV}</span>
+      </div>
+      <div className="st-note">
+        <p>
+          {isLocal
+            ? '当前是本机运行：可以读写本地语料、跑批处理、直连模型调试。'
+            : '当前是线上静态产物：所有逻辑只在浏览器里跑，没有后端、没有服务端密钥；需要批处理或重生成时请在本地执行。'}
+        </p>
+      </div>
 
       <div className="hx-head">
         <span>说明</span>

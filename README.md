@@ -29,3 +29,11 @@ python3 scripts/pack-single.py dist/app-single.html   # 打成单文件，便于
 调试入口：`/?view=reading&article=<id>&p=7`、`/?view=practice&phase=quiz` 可直接落到某一屏 / 某一题。
 
 未完成：场景词库 / 笔记 / 形近词页面、AI 接入（划词生成与重生成目前只给提示）。听力音频在 `media/`，文件名与平台存储保持一致。
+
+## 开发约束
+
+1. 线上只部署静态网页，不引入任何服务端运行时。
+2. 所有资源（语料构建、音频对齐、AI 重生成）只在本地处理，结果以静态文件提交。
+3. 用 `.env.local` 的 `env=local` 控制本地能力，代码统一读 `src/lib/env.ts`。
+
+细则见 `docs/07-CONSTRAINTS.md`。
