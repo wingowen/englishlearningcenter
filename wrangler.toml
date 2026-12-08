@@ -1,0 +1,6 @@
+name = "englishlearningcenter"
+compatibility_date = "2024-12-01"
+
+# 纯静态产物，不使用 Worker 脚本；Cloudflare Workers Static Assets 直接托管 dist/
+[assets]
+directory = "./dist"
