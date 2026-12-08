@@ -45,6 +45,9 @@ export function Home({ articles, materials, onOpenArticle, onOpenListening, onOp
   return (
     <div className="page with-tabbar">
       <header className="hx-top">
+        <button className="hx-set" onClick={() => onOpen('settings')}>
+          设置
+        </button>
         <div className="hx-kicker">English Learning Center</div>
         <h1>英语学习中心</h1>
         <p>

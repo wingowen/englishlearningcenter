@@ -5,6 +5,7 @@ import { Home } from './views/Home'
 import { Reading } from './views/Reading'
 import { Practice } from './views/Practice'
 import { Favorites } from './views/Favorites'
+import { Settings } from './views/Settings'
 import { Listening } from './views/Listening'
 import { Stub } from './views/Stub'
 import { WordSheet } from './components/WordSheet'
@@ -119,7 +120,9 @@ export default function App() {
 
       {view === 'favorites' && <Favorites onWord={openWord} onBack={() => setView('home')} />}
 
-      {!['home', 'reading', 'listening', 'practice', 'favorites'].includes(view) && (
+      {view === 'settings' && <Settings onBack={() => setView('home')} />}
+
+      {!['home', 'reading', 'listening', 'practice', 'favorites', 'settings'].includes(view) && (
         <Stub view={view} onBack={() => setView('home')} />
       )}
 
