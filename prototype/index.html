@@ -1,0 +1,523 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>英语学习中心 · 交互原型</title>
+<style>
+/* ===== tokens ===== */
+:root{
+  --paper:#f6f4ef; --surface:#fff; --ink:#1f2b31; --ink-soft:#5c6b73; --ink-muted:#8a9499;
+  --line:#e7e1d3; --line-soft:#f0ece1; --accent:#0f6e6b; --accent-soft:#e2efed;
+  --blue:#4A5FBF; --blue-soft:#EAEDFB; --warn:#9a6b21; --warn-soft:#FBF0DC;
+  --danger:#B23B2E; --danger-soft:#FBE9E7;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0}
+body{
+  background:#e7e3da; color:var(--ink);
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",Arial,sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+.serif{font-family:Georgia,"Times New Roman","Songti SC",serif}
+
+/* ===== page chrome ===== */
+.head{padding:52px 56px 20px;max-width:1500px}
+.eyebrow{font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:var(--accent)}
+.head h1{font-size:34px;font-weight:600;letter-spacing:-.02em;margin:12px 0 10px}
+.head p{max-width:660px;font-size:14px;line-height:1.75;color:var(--ink-soft);margin:0}
+.tags{display:flex;gap:8px;margin-top:18px;flex-wrap:wrap}
+.tag{font-size:11.5px;color:var(--ink-soft);background:#fff;border:1px solid var(--line);border-radius:999px;padding:5px 11px}
+
+.gallery{display:flex;gap:44px;padding:14px 56px 96px;overflow-x:auto;align-items:flex-start}
+.wrap{flex:0 0 auto}
+.cap{display:flex;gap:10px;align-items:baseline;margin-top:20px;font-size:13px;color:var(--ink-soft)}
+.cap .n{font-family:Georgia,serif;font-size:12px;letter-spacing:.08em;color:var(--accent)}
+
+/* ===== phone ===== */
+.phone{
+  width:390px;height:844px;border-radius:44px;background:var(--paper);position:relative;overflow:hidden;
+  box-shadow:0 34px 70px -26px rgba(31,43,49,.45), 0 0 0 1px rgba(31,43,49,.10), inset 0 0 0 6px #12171a;
+}
+.screen{position:absolute;inset:0;display:flex;flex-direction:column;background:var(--paper)}
+.status{flex:0 0 auto;height:50px;display:flex;align-items:center;justify-content:space-between;padding:0 28px;font-size:12px;font-weight:600}
+.status .r{display:flex;gap:5px;align-items:center;opacity:.75}
+.body{flex:1 1 auto;overflow:hidden;padding:0 20px}
+.tabbar{flex:0 0 auto;height:72px;border-top:1px solid var(--line-soft);background:rgba(255,255,255,.92);display:flex;align-items:flex-start;padding:9px 8px 0;gap:2px}
+.tab{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px}
+.tab svg{width:21px;height:21px;stroke:#aab1b4;fill:none;stroke-width:1.7}
+.tab.on svg{stroke:var(--accent)}
+.tab span{font-size:10px;color:#aab1b4}
+.tab.on span{color:var(--accent);font-weight:600}
+
+/* ===== shared bits ===== */
+.sec{display:flex;align-items:center;justify-content:space-between;margin:20px 0 10px}
+.sec b{font-size:12px;letter-spacing:.13em;color:var(--ink-muted);font-weight:600;text-transform:uppercase}
+.sec i{font-size:12px;color:var(--accent);font-style:normal}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:16px}
+.row{display:flex;align-items:center}
+.chip{display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:3px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent)}
+.chip.blue{background:var(--blue-soft);color:var(--blue)}
+.chip.warn{background:var(--warn-soft);color:var(--warn)}
+.dot{width:5px;height:5px;border-radius:50%;background:currentColor;opacity:.7}
+
+/* ===== 01 launch ===== */
+.l-top{padding-top:8px}
+.l-kicker{font-size:10.5px;letter-spacing:.22em;color:var(--accent);font-weight:600}
+.l-h1{font-size:30px;font-weight:700;margin:8px 0 6px;letter-spacing:-.02em}
+.l-sub{font-size:13px;color:var(--ink-soft)}
+.l-stat{display:flex;gap:8px;margin-top:18px}
+.l-stat .c{flex:1;padding:12px 12px 13px;border-radius:14px;background:var(--surface);border:1px solid var(--line)}
+.l-stat .c b{display:block;font-family:Georgia,serif;font-size:20px;font-weight:600}
+.l-stat .c span{display:block;font-size:10.5px;color:var(--ink-muted);margin-top:2px}
+.mod{display:flex;align-items:center;gap:13px;padding:15px 15px;margin-bottom:10px}
+.mod .ico{width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;flex:0 0 auto}
+.mod .ico svg{width:20px;height:20px;fill:none;stroke-width:1.8}
+.mod .ico.g{background:var(--accent-soft);stroke:var(--accent)} .mod .ico.g svg{stroke:var(--accent)}
+.mod .ico.b{background:var(--blue-soft)} .mod .ico.b svg{stroke:var(--blue)}
+.mod .ico.o{background:#FBF3E2} .mod .ico.o svg{stroke:#B45309}
+.mod .txt{flex:1;min-width:0}
+.mod .txt b{display:block;font-size:15.5px;font-weight:600;letter-spacing:-.01em}
+.mod .txt span{display:block;font-size:11.5px;color:var(--ink-muted);margin-top:3px}
+.mod .arw{width:16px;height:16px;stroke:#c5c0b2;fill:none;stroke-width:1.8}
+.l-note{margin-top:20px;font-size:11px;line-height:1.7;color:#a9a294}
+
+/* ===== 02 home ===== */
+.h-head{display:flex;align-items:center;justify-content:space-between;padding-top:2px}
+.h-head .t{font-size:20px;font-weight:700;letter-spacing:-.01em}
+.h-head .r{font-size:12px;color:var(--accent)}
+.stats{display:flex;padding:16px 4px;margin-top:4px}
+.stats .s{flex:1;text-align:center;position:relative}
+.stats .s b{font-family:Georgia,serif;font-size:23px;font-weight:600;display:block}
+.stats .s span{font-size:10.5px;color:var(--ink-muted);display:block;margin-top:3px}
+.stats .s+.s:before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:1px;background:var(--line-soft)}
+.art{display:flex;align-items:flex-start;gap:12px;padding:13px 14px;margin-bottom:8px}
+.art .idx{font-family:Georgia,serif;font-size:13px;color:#c9c2b0;padding-top:2px;width:16px}
+.art .m{flex:1;min-width:0}
+.art .m b{display:block;font-family:Georgia,serif;font-size:15px;line-height:1.35;font-weight:600}
+.art .m span{display:block;font-size:11px;color:var(--ink-muted);margin-top:5px}
+.play-card{background:linear-gradient(160deg,#0f6e6b,#12595a);border-radius:18px;padding:16px 16px 14px;color:#eef5f4;margin-top:4px}
+.play-card .k{font-size:10px;letter-spacing:.18em;opacity:.65}
+.play-card .w{font-family:Georgia,serif;font-size:26px;margin:7px 0 3px;font-weight:600}
+.play-card .p{font-size:12px;opacity:.7;letter-spacing:.02em}
+.play-card .mt{font-size:12px;line-height:1.65;margin-top:9px;opacity:.85;border-top:1px solid rgba(255,255,255,.16);padding-top:9px}
+.play-card .ctl{display:flex;align-items:center;justify-content:space-between;margin-top:12px}
+.play-card .ctl .btn{width:46px;height:46px;border-radius:50%;background:#f6f4ef;display:flex;align-items:center;justify-content:center}
+.play-card .ctl .btn svg{width:18px;height:18px;fill:var(--accent)}
+.play-card .ctl .side{display:flex;gap:8px}
+.play-card .ctl .side div{width:34px;height:34px;border-radius:50%;border:1px solid rgba(255,255,255,.3);display:flex;align-items:center;justify-content:center;font-size:13px}
+.tiles{display:flex;gap:10px;margin-top:2px}
+.tile{flex:1;padding:13px;border-radius:14px;background:#fff;border:1px solid var(--line)}
+.tile b{display:block;font-size:13.5px}
+.tile span{display:block;font-size:11px;color:var(--ink-muted);margin-top:4px}
+.foot{font-size:10.5px;line-height:1.7;color:#ada694;margin-top:16px}
+
+/* ===== 03 reading ===== */
+.r-head{display:flex;align-items:center;gap:10px;padding:4px 0 8px}
+.r-head .bk{width:28px;height:28px;border-radius:50%;border:1px solid var(--line);display:flex;align-items:center;justify-content:center}
+.r-head .bk svg{width:14px;height:14px;stroke:var(--ink-soft);fill:none;stroke-width:2}
+.r-head .tt{flex:1;min-width:0}
+.r-head .tt b{display:block;font-family:Georgia,serif;font-size:14.5px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.r-head .tt span{font-size:10.5px;color:var(--ink-muted)}
+.r-head .pg{font-size:11px;color:var(--ink-muted);letter-spacing:.05em}
+.audio{display:flex;align-items:center;gap:13px;padding:12px 13px;border-radius:14px;background:#fff;border:1px solid var(--line)}
+.audio .pl{width:38px;height:38px;border-radius:50%;background:var(--accent);display:flex;align-items:center;justify-content:center;flex:0 0 auto}
+.audio .pl svg{width:14px;height:14px;fill:#fff;margin-left:2px}
+.audio .bars{flex:1;display:flex;align-items:center;gap:3px;height:22px}
+.audio .bars i{width:3px;border-radius:2px;background:#cfe0dd;display:block}
+.audio .dur{font-size:11px;color:var(--ink-muted);font-variant-numeric:tabular-nums}
+.audio .regen{font-size:10.5px;color:var(--accent);padding:4px 8px;border-radius:999px;background:var(--accent-soft)}
+.text{font-size:16px;line-height:1.82;color:#243136;margin-top:16px;font-family:Georgia,"PingFang SC",serif}
+.tok{border:0;background:none;padding:0;font:inherit;color:inherit;cursor:pointer}
+.tok.v{box-shadow:inset 0 -1px 0 var(--accent);border-bottom:1px dashed rgba(15,110,107,.55);padding-bottom:1px}
+.tok.c{box-shadow:inset 0 -1px 0 var(--blue);border-bottom:1px solid rgba(74,95,191,.5);padding-bottom:1px}
+.fn{font-size:11px;line-height:1.7;color:#a9a294;margin-top:14px;padding-top:12px;border-top:1px solid var(--line-soft)}
+.tr-card{margin-top:14px;padding:13px 14px}
+.tr-card .hd{display:flex;align-items:center;justify-content:space-between;margin-bottom:9px}
+.tr-card .hd b{font-size:12px;letter-spacing:.1em;color:var(--ink-muted);text-transform:uppercase}
+.tr-card .hd i{font-size:11px;color:var(--accent);font-style:normal}
+.tr-card .en{font-family:Georgia,serif;font-size:12.5px;line-height:1.65;color:#48575d}
+.tr-card .zh{font-size:14px;line-height:1.75;margin-top:8px;padding-top:9px;border-top:1px solid var(--line-soft)}
+.vocab{display:flex;gap:7px;flex-wrap:wrap;margin-top:4px}
+.vchip{display:inline-flex;align-items:center;gap:5px;font-size:12px;padding:6px 10px;border-radius:10px;background:#fff;border:1px solid var(--line)}
+.vchip .b{font-size:9px;padding:1px 5px;border-radius:4px;background:var(--blue-soft);color:var(--blue)}
+.nav{display:flex;gap:9px;margin-top:16px}
+.nav .b{flex:1;height:42px;border-radius:12px;border:1px solid var(--line);background:#fff;display:flex;align-items:center;justify-content:center;gap:6px;font-size:13px;color:var(--ink-soft)}
+.nav .b.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+
+/* ===== 04 sheet ===== */
+.dim{position:absolute;inset:0;background:rgba(24,32,36,.34);backdrop-filter:blur(1.5px)}
+.sheet{position:absolute;left:0;right:0;bottom:0;background:#fff;border-radius:22px 22px 0 0;padding:10px 18px 22px;box-shadow:0 -20px 50px rgba(20,30,34,.18)}
+.handle{width:38px;height:4px;border-radius:99px;background:#e3ded0;margin:0 auto 12px}
+.sh-head{display:flex;align-items:flex-start;gap:10px}
+.sh-head .l{flex:1;min-width:0}
+.sh-badges{display:flex;gap:6px;margin-bottom:7px}
+.sh-word{font-family:Georgia,serif;font-size:27px;font-weight:600;line-height:1.1}
+.sh-ph{font-size:12.5px;color:var(--ink-muted);margin-top:4px;letter-spacing:.02em}
+.sh-r{display:flex;gap:8px;align-items:center}
+.sh-r .c{width:34px;height:34px;border-radius:50%;border:1px solid var(--line);display:flex;align-items:center;justify-content:center}
+.sh-r .c svg{width:15px;height:15px;stroke:var(--ink-soft);fill:none;stroke-width:1.8}
+.blk{margin-top:13px;padding-top:12px;border-top:1px solid var(--line-soft)}
+.blk .h{display:flex;align-items:center;justify-content:space-between;margin-bottom:7px}
+.blk .h b{font-size:11px;letter-spacing:.12em;color:var(--ink-muted);text-transform:uppercase}
+.blk .h i{font-size:10.5px;color:var(--accent);font-style:normal}
+.blk p{margin:0;font-size:13.5px;line-height:1.72;color:#35434a}
+.note{background:#FBF3E2;border-radius:11px;padding:11px 12px;font-size:12.5px;line-height:1.75;color:#7C5A2E}
+.note b{color:#B45309;font-weight:600}
+.sh-foot{display:flex;gap:9px;margin-top:14px}
+.sh-foot .b{flex:1;height:42px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:13px;border:1px solid var(--line);color:var(--danger);background:#fff}
+.sh-foot .b.gray{color:var(--ink-soft)}
+
+/* ===== 05 translation ===== */
+.t-head{display:flex;align-items:center;justify-content:space-between;padding:4px 0 12px}
+.t-head b{font-size:20px;font-weight:700}
+.t-head .r{font-size:11.5px;color:var(--accent);padding:6px 10px;border-radius:999px;background:var(--accent-soft)}
+.tr-item{padding:15px 15px 16px;margin-bottom:10px}
+.tr-item .lb{display:flex;align-items:center;gap:7px;margin-bottom:9px}
+.tr-item .lb span{font-size:10px;letter-spacing:.1em;color:var(--accent);font-weight:600}
+.tr-item .lb i{font-size:10.5px;color:var(--ink-muted);font-style:normal}
+.tr-item .en{font-family:Georgia,serif;font-size:13.5px;line-height:1.7;color:#3f4e55}
+.tr-item hr{border:0;border-top:1px solid var(--line-soft);margin:11px 0 10px}
+.tr-item .zh{font-size:14px;line-height:1.8}
+
+/* ===== 06 practice ===== */
+.p-head{display:flex;align-items:center;justify-content:space-between;padding:4px 0 10px}
+.p-head b{font-size:19px;font-weight:700}
+.p-head span{font-family:Georgia,serif;font-size:12px;color:var(--ink-muted)}
+.bar{height:4px;border-radius:99px;background:#e9e4d6;overflow:hidden;margin-bottom:16px}
+.bar i{display:block;height:100%;width:25%;background:var(--accent);border-radius:99px}
+.q-card{padding:18px 16px}
+.q-card .k{font-size:10.5px;letter-spacing:.14em;color:var(--ink-muted);text-transform:uppercase}
+.q-card .q{margin:10px 0 4px;font-size:16px;line-height:1.6;font-weight:600}
+.q-card .w{font-family:Georgia,serif;font-size:22px;font-weight:600;margin-top:8px}
+.opt{display:flex;align-items:flex-start;gap:10px;padding:12px 12px 12px 11px;border:1px solid var(--line);border-radius:12px;margin-top:9px;background:#fff;font-size:13.5px;line-height:1.6}
+.opt .a{width:19px;height:19px;border-radius:50%;border:1px solid #d8d2c2;font-size:10.5px;display:flex;align-items:center;justify-content:center;color:var(--ink-muted);flex:0 0 auto;margin-top:1px}
+.opt.ok{border-color:#9fc9c1;background:var(--accent-soft)}
+.opt.ok .a{background:var(--accent);border-color:var(--accent);color:#fff}
+.opt.bad{border-color:#e2b3aa;background:var(--danger-soft)}
+.opt.bad .a{background:var(--danger);border-color:var(--danger);color:#fff}
+.exp{margin-top:12px;padding:12px 13px;border-radius:12px;background:#FBF3E2;font-size:12.5px;line-height:1.75;color:#7C5A2E}
+.exp b{display:block;font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:#B45309;margin-bottom:5px}
+.next{margin-top:14px;height:46px;border-radius:13px;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;font-size:14.5px;font-weight:600}
+
+@media (max-width:760px){
+  .head{padding:28px 20px 12px}
+  .head h1{font-size:24px}
+  .gallery{padding:8px 20px 60px;gap:24px}
+  .phone{transform-origin:top left}
+}
+</style>
+</head>
+<body>
+
+<header class="head">
+  <div class="eyebrow">Prototype · v0.1</div>
+  <h1>英语学习中心 · 界面原型</h1>
+  <p>六屏核心链路，1:1 复刻暖米色纸张 + 白卡片的视觉系统。文案与词条取自真实语料《What Do Whales Feel?》，不是占位假字。</p>
+  <div class="tags">
+    <span class="tag">纸张底色 #f6f4ef</span>
+    <span class="tag">主色 #0f6e6b</span>
+    <span class="tag">英文标题 Georgia</span>
+    <span class="tag">词条绿虚线 / 搭配蓝实线</span>
+  </div>
+</header>
+
+<div class="gallery">
+
+  <!-- ================= 01 学习中心 ================= -->
+  <div class="wrap">
+    <div class="phone"><div class="screen">
+      <div class="status"><span>9:41</span><div class="r"><span>●●●</span><span>▰</span></div></div>
+      <div class="body l-top">
+        <div class="l-kicker">ENGLISH LEARNING CENTER</div>
+        <div class="l-h1">英语学习中心</div>
+        <div class="l-sub">精读 · 词条 · 听力 · 笔记</div>
+
+        <div class="l-stat">
+          <div class="c"><b>5</b><span>篇文章</span></div>
+          <div class="c"><b>203</b><span>条词条</span></div>
+          <div class="c"><b>124</b><span>场景词</span></div>
+        </div>
+
+        <div class="sec" style="margin-top:22px"><b>学习模块</b><i>5 个</i></div>
+
+        <div class="card mod">
+          <div class="ico g"><svg viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H19v15H6.5A2.5 2.5 0 0 0 4 20.5z"/><path d="M8 7h7M8 11h5"/></svg></div>
+          <div class="txt"><b>英语精读</b><span>逐段标注 · 句子精翻 · 长难句拆解</span></div>
+          <svg class="arw" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+        </div>
+
+        <div class="card mod">
+          <div class="ico b"><svg viewBox="0 0 24 24"><path d="M4 14v-2a8 8 0 0 1 16 0v2"/><rect x="3" y="13" width="4" height="7" rx="1.5"/><rect x="17" y="13" width="4" height="7" rx="1.5"/></svg></div>
+          <div class="txt"><b>雅思听力</b><span>2 份原文 · 音频待重新导入</span></div>
+          <span class="chip warn">待导入</span>
+        </div>
+
+        <div class="card mod">
+          <div class="ico o"><svg viewBox="0 0 24 24"><path d="M12 4l2.2 5.2 5.6.5-4.2 3.7 1.3 5.5L12 16.4 7.1 19l1.3-5.5L4.2 9.7l5.6-.5z"/></svg></div>
+          <div class="txt"><b>场景词汇材料库</b><span>6 类场景 · 124 条 · 熟读模式</span></div>
+          <svg class="arw" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+        </div>
+
+        <div class="card mod">
+          <div class="ico g"><svg viewBox="0 0 24 24"><path d="M5 4h9l4 4v12H5z"/><path d="M14 4v4h4M8 12h8M8 15h5"/></svg></div>
+          <div class="txt"><b>学习笔记</b><span>2 张卡片 · 后台生成</span></div>
+          <svg class="arw" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+        </div>
+
+        <div class="card mod">
+          <div class="ico b"><svg viewBox="0 0 24 24"><path d="M12 4v16M5 8h3l1.5 8H5zM16 8h3l1.5 8h-3z"/></svg></div>
+          <div class="txt"><b>形近词辨析</b><span>6 组 · 拼写纠正 · 记忆技巧</span></div>
+          <svg class="arw" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+        </div>
+
+        <div class="l-note">译文与注释为学习辅助内容，仅供参考。</div>
+      </div>
+    </div></div>
+    <div class="cap"><span class="n">01</span><span>学习中心 / launch</span></div>
+  </div>
+
+  <!-- ================= 02 精读首页 ================= -->
+  <div class="wrap">
+    <div class="phone"><div class="screen">
+      <div class="status"><span>9:41</span><div class="r"><span>●●●</span><span>▰</span></div></div>
+      <div class="body">
+        <div class="h-head"><span class="t">精读</span><span class="r">学习中心 ›</span></div>
+
+        <div class="card" style="margin-top:12px">
+          <div class="stats">
+            <div class="s"><b class="serif">5</b><span>文章</span></div>
+            <div class="s"><b class="serif">42</b><span>自然段</span></div>
+            <div class="s"><b class="serif">203</b><span>词条</span></div>
+          </div>
+        </div>
+
+        <div class="sec"><b>最近文章</b><i>全部 5 篇 ›</i></div>
+
+        <div class="card art">
+          <div class="idx">01</div>
+          <div class="m"><b>What Do Whales Feel?</b><span>4-1-2 · 7 段 · 76 词条 · 音频已存</span></div>
+        </div>
+        <div class="card art">
+          <div class="idx">02</div>
+          <div class="m"><b>Alternative Medicine in Australia</b><span>4-2-2 · 7 段 · 40 词条</span></div>
+        </div>
+        <div class="card art">
+          <div class="idx">03</div>
+          <div class="m"><b>Lost for Words</b><span>4-2-1 · 8 段 · 34 词条 · 译文待生成</span></div>
+        </div>
+
+        <div class="sec" style="margin-top:16px"><b>词条播放器</b><i>全部 ›</i></div>
+        <div class="play-card">
+          <div class="k">WORD OF THE DAY · 第 3 / 76</div>
+          <div class="w">rudimentary</div>
+          <div class="p">/ˌruːdɪˈmentəri/ · adj. 基本的，未充分发展的</div>
+          <div class="mt">原文：the nerves serving these have degenerated or are <em style="font-style:normal;text-decoration:underline">rudimentary</em>.</div>
+          <div class="ctl">
+            <div class="side"><div>‹</div><div>↻</div></div>
+            <div class="btn"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div>
+            <div class="side"><div>›</div><div>★</div></div>
+          </div>
+        </div>
+
+        <div class="tiles" style="margin-top:14px">
+          <div class="tile"><b>生词本</b><span>0 条收藏 · 暂无</span></div>
+          <div class="tile"><b>场景词库</b><span>124 条 · 6 类</span></div>
+        </div>
+
+        <div class="foot">译文与注释为学习辅助内容，仅供参考。</div>
+      </div>
+      <div class="tabbar">
+        <div class="tab on"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9H4z"/></svg><span>首页</span></div>
+        <div class="tab"><svg viewBox="0 0 24 24"><path d="M4 5h7v14H4zM13 5h7v14h-7z"/></svg><span>原文精读</span></div>
+        <div class="tab"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>词条练习</span></div>
+        <div class="tab"><svg viewBox="0 0 24 24"><path d="M5 4h9l4 4v12H5z"/><path d="M9 12h6M9 15h4"/></svg><span>全文翻译</span></div>
+      </div>
+    </div></div>
+    <div class="cap"><span class="n">02</span><span>精读首页 / home</span></div>
+  </div>
+
+  <!-- ================= 03 单段精读 ================= -->
+  <div class="wrap">
+    <div class="phone"><div class="screen">
+      <div class="status"><span>9:41</span><div class="r"><span>●●●</span><span>▰</span></div></div>
+      <div class="body">
+        <div class="r-head">
+          <div class="bk"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="tt"><b>What Do Whales Feel?</b><span>4-1-2 · 精读</span></div>
+          <div class="pg">01 / 07</div>
+        </div>
+
+        <div class="audio">
+          <div class="pl"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div>
+          <div class="bars">
+            <i style="height:8px"></i><i style="height:14px"></i><i style="height:20px"></i><i style="height:11px"></i><i style="height:17px"></i><i style="height:6px"></i><i style="height:13px"></i><i style="height:19px"></i><i style="height:9px"></i><i style="height:15px"></i><i style="height:7px"></i><i style="height:12px"></i><i style="height:18px"></i><i style="height:8px"></i><i style="height:14px"></i><i style="height:10px"></i><i style="height:16px"></i><i style="height:7px"></i>
+          </div>
+          <div class="dur">00:42</div>
+          <div class="regen">重新生成</div>
+        </div>
+
+        <div class="text">
+          Some of the senses that we and other <button class="tok v">terrestrial</button> mammals <button class="tok v">take for granted</button> are either <button class="tok c">reduced or absent</button> in <button class="tok v">cetaceans</button> or fail to function well in water. For example, it appears from their brain structure that <button class="tok v">toothed species</button> are unable to smell. Baleen species, on the other hand, appear to have some related brain structures but it is not known whether these are functional. It has been speculated that, as the <button class="tok v">blowholes</button> evolved and migrated to the top of the head, the <button class="tok v">neural pathways</button> serving sense of smell may have been nearly all <button class="tok v">sacrificed</button>.
+        </div>
+
+        <div class="fn">注：本段讨论鲸类感官的退化。留意 either … or 的并列结构，以及 on the other hand 的转折。</div>
+
+        <div class="card tr-card">
+          <div class="hd"><b>逐句精翻</b><i>刷新 ↻</i></div>
+          <div class="en">Some of the senses that we and other terrestrial mammals take for granted are either reduced or absent in cetaceans…</div>
+          <div class="zh">我们和其他陆生哺乳动物认为理所当然的一些感官，在鲸类中要么减弱要么缺失，要么在水中无法正常运作。</div>
+        </div>
+
+        <div class="sec" style="margin-top:14px"><b>本段词条</b><i>9 个</i></div>
+        <div class="vocab">
+          <div class="vchip"><span>terrestrial</span></div>
+          <div class="vchip"><span>take for granted</span><span class="b">搭配</span></div>
+          <div class="vchip"><span>cetaceans</span></div>
+          <div class="vchip"><span>toothed species</span></div>
+          <div class="vchip"><span>blowholes</span></div>
+        </div>
+
+        <div class="nav">
+          <div class="b">‹ 上一段</div>
+          <div class="b primary">下一段 ›</div>
+        </div>
+      </div>
+      <div class="tabbar">
+        <div class="tab"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9H4z"/></svg><span>首页</span></div>
+        <div class="tab on"><svg viewBox="0 0 24 24"><path d="M4 5h7v14H4zM13 5h7v14h-7z"/></svg><span>原文精读</span></div>
+        <div class="tab"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>词条练习</span></div>
+        <div class="tab"><svg viewBox="0 0 24 24"><path d="M5 4h9l4 4v12H5z"/><path d="M9 12h6M9 15h4"/></svg><span>全文翻译</span></div>
+      </div>
+    </div></div>
+    <div class="cap"><span class="n">03</span><span>单段精读 / reading</span></div>
+  </div>
+
+  <!-- ================= 04 词条抽屉 ================= -->
+  <div class="wrap">
+    <div class="phone"><div class="screen">
+      <div class="status"><span>9:41</span><div class="r"><span>●●●</span><span>▰</span></div></div>
+      <div class="body" style="filter:blur(.4px)">
+        <div class="r-head">
+          <div class="bk"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></div>
+          <div class="tt"><b>What Do Whales Feel?</b><span>4-1-2 · 精读</span></div>
+          <div class="pg">01 / 07</div>
+        </div>
+        <div class="audio">
+          <div class="pl"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></div>
+          <div class="bars"><i style="height:9px"></i><i style="height:16px"></i><i style="height:7px"></i><i style="height:13px"></i><i style="height:19px"></i><i style="height:8px"></i><i style="height:14px"></i><i style="height:10px"></i></div>
+          <div class="dur">00:42</div>
+        </div>
+        <div class="text" style="font-size:15.5px">
+          Some of the senses that we and other terrestrial mammals <span style="border-bottom:1px dashed rgba(15,110,107,.6)">take for granted</span> are either reduced or absent in cetaceans or fail to function well in water…
+        </div>
+      </div>
+      <div class="dim"></div>
+      <div class="sheet">
+        <div class="handle"></div>
+        <div class="sh-head">
+          <div class="l">
+            <div class="sh-badges"><span class="chip">verb phrase</span><span class="chip blue">固定搭配</span></div>
+            <div class="sh-word serif">take for granted</div>
+            <div class="sh-ph">/teɪk fɔːr ɡrænd/</div>
+          </div>
+          <div class="sh-r">
+            <div class="c"><svg viewBox="0 0 24 24"><path d="M5 10v4h3l4 4V6L8 10zM16 9a4 4 0 0 1 0 6"/></svg></div>
+            <div class="c"><svg viewBox="0 0 24 24"><path d="M12 4l2.4 5.6 6 .5-4.6 4 1.4 5.9L12 16.6 6.8 20l1.4-5.9-4.6-4 6-.5z"/></svg></div>
+          </div>
+        </div>
+
+        <div class="blk">
+          <div class="h"><b>释义</b><i>刷新 ↻</i></div>
+          <p>认为……理所当然；对……习以为常。文中指人类与陆生哺乳动物把某些感官视作天然具备，而鲸类却已退化或缺失。</p>
+        </div>
+
+        <div class="blk">
+          <div class="h"><b>考点扩展</b></div>
+          <div class="note">
+            <b>同义替换：</b>regard as normal / assume without question / overlook。<br>
+            <b>搭配结构：</b>take + 名词 + for granted，代词作宾语时须置中：take it for granted that…
+          </div>
+        </div>
+
+        <div class="sh-foot">
+          <div class="b">删除词条</div>
+          <div class="b gray">关闭</div>
+        </div>
+      </div>
+    </div></div>
+    <div class="cap"><span class="n">04</span><span>词条抽屉 / WordSheet</span></div>
+  </div>
+
+  <!-- ================= 05 全文翻译 ================= -->
+  <div class="wrap">
+    <div class="phone"><div class="screen">
+      <div class="status"><span>9:41</span><div class="r"><span>●●●</span><span>▰</span></div></div>
+      <div class="body">
+        <div class="t-head"><b>全文翻译</b><span class="r">重新生成 ↻</span></div>
+
+        <div class="card tr-item">
+          <div class="lb"><span>第 1 段</span><i>鲸类嗅觉与味觉的退化或缺失</i></div>
+          <div class="en">Some of the senses that we and other terrestrial mammals take for granted are either reduced or absent in cetaceans or fail to function well in water.</div>
+          <hr>
+          <div class="zh">我们和其他陆生哺乳动物认为理所当然的一些感官，在鲸类中要么减弱要么缺失，要么在水中无法正常运作。</div>
+        </div>
+
+        <div class="card tr-item">
+          <div class="lb"><span>第 2 段</span><i>齿鲸与须鲸的嗅觉差异</i></div>
+          <div class="en">For example, it appears from their brain structure that toothed species are unable to smell. Baleen species, on the other hand, appear to have some related brain structures…</div>
+          <hr>
+          <div class="zh">例如，从它们的大脑结构来看，齿鲸似乎无法嗅觉。另一方面，须鲸似乎拥有一些相关的脑结构，但尚不清楚这些结构是否具有功能。</div>
+        </div>
+
+        <div class="fn" style="margin-top:14px">译文仅供参考，理解以英文原文为准。<br>共 7 段，已生成 7 段。</div>
+      </div>
+      <div class="tabbar">
+        <div class="tab"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9H4z"/></svg><span>首页</span></div>
+        <div class="tab"><svg viewBox="0 0 24 24"><path d="M4 5h7v14H4zM13 5h7v14h-7z"/></svg><span>原文精读</span></div>
+        <div class="tab"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>词条练习</span></div>
+        <div class="tab on"><svg viewBox="0 0 24 24"><path d="M5 4h9l4 4v12H5z"/><path d="M9 12h6M9 15h4"/></svg><span>全文翻译</span></div>
+      </div>
+    </div></div>
+    <div class="cap"><span class="n">05</span><span>全文翻译 / translation</span></div>
+  </div>
+
+  <!-- ================= 06 词条练习 ================= -->
+  <div class="wrap">
+    <div class="phone"><div class="screen">
+      <div class="status"><span>9:41</span><div class="r"><span>●●●</span><span>▰</span></div></div>
+      <div class="body">
+        <div class="p-head"><b>词条练习</b><span>03 / 12</span></div>
+        <div class="bar"><i></i></div>
+
+        <div class="card q-card">
+          <div class="k">看词选义</div>
+          <div class="w serif">take for granted</div>
+          <div class="q">在《What Do Whales Feel?》中，这个短语最接近的意思是？</div>
+
+          <div class="opt"><div class="a">A</div><span>把某事物视为理所当然，不加质疑</span></div>
+          <div class="opt ok"><div class="a">✓</div><span>认为……是天然具备的，因而忽视其存在</span></div>
+          <div class="opt bad"><div class="a">✕</div><span>主动索取某物并拒绝归还</span></div>
+          <div class="opt"><div class="a">D</div><span>在没有证据的情况下否认某事</span></div>
+
+          <div class="exp">
+            <b>解析</b>
+            短语本义为“认为……理所当然”，文中指人类把感官视作天然具备；与 assume without question 同义。注意 B 项更贴合原文语境，A 项虽近但缺了“忽视”的意味。
+          </div>
+
+          <div class="next">下一题 ›</div>
+        </div>
+      </div>
+      <div class="tabbar">
+        <div class="tab"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9H4z"/></svg><span>首页</span></div>
+        <div class="tab"><svg viewBox="0 0 24 24"><path d="M4 5h7v14H4zM13 5h7v14h-7z"/></svg><span>原文精读</span></div>
+        <div class="tab on"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>词条练习</span></div>
+        <div class="tab"><svg viewBox="0 0 24 24"><path d="M5 4h9l4 4v12H5z"/><path d="M9 12h6M9 15h4"/></svg><span>全文翻译</span></div>
+      </div>
+    </div></div>
+    <div class="cap"><span class="n">06</span><span>词条练习 / practice</span></div>
+  </div>
+
+</div>
+</body>
+</html>
