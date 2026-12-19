@@ -9,3 +9,10 @@ src/data/corpus.backup.json
 .venv-asr/
 scripts/.cache/
 !.env.example
+data/local/
+
+# 导出的示例 vault（可随时用 scripts/export-to-vault.mjs 重新生成）
+ob/
+
+# 测试用的临时 bundle
+obsidian-plugin/test/.bundle*.cjs
