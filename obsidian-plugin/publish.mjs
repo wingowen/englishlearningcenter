@@ -16,6 +16,7 @@ const ROOT = path.dirname(HERE)
 const REPO_DIR = path.join(process.env.HOME || '', 'Documents', 'obsidian-elc')
 const argv = process.argv.slice(2)
 const dry = argv.includes('--dry-run')
+const releaseOnly = argv.includes('--release-only')
 const bumpIdx = argv.indexOf('--bump')
 const bump = bumpIdx >= 0 ? argv[bumpIdx + 1] : 'patch'
 
@@ -24,12 +25,24 @@ const capture = (cmd, args, input) =>
   execFileSync(cmd, args, { input, encoding: 'utf8' }).trim()
 
 const remote = capture('git', ['-C', REPO_DIR, 'remote', 'get-url', 'origin'])
-const m = remote.match(/github\.com[:/]([^/]+)\/([^/.]+)/)
-if (!m) throw new Error(`无法从 remote 解析 owner/repo：${remote}`)
-const [, OWNER, REPO] = m
+// 兼容 https://github.com/o/r.git、git@github.com:o/r.git、ssh://git@ssh.github.com:443/o/r.git（端口不能当 owner）
+const clean = remote
+  .replace(/^(?:ssh|https?):\/\//, '')
+  .replace(/^[^@/]*@/, '')
+  .replace(/^[^/]*github\.com(?::\d+)?[:/]/, '')
+  .replace(/\.git$/, '')
+  .replace(/\/+$/, '')
+const [OWNER, REPO] = clean.split('/')
+if (!OWNER || !REPO) throw new Error(`无法从 remote 解析 owner/repo：${remote}`)
 
-// 1. 版本号 + 构建产物
-run('node', [path.join(HERE, 'release.mjs'), '--bump', bump, '--to', REPO_DIR])
+// 1. 版本号 + 构建产物（--release-only 时跳过，直接用 dist 里现有的）
+if (releaseOnly) {
+  for (const f of ['main.js', 'manifest.json', 'styles.css']) {
+    if (!fs.existsSync(path.join(REPO_DIR, f))) throw new Error(`缺少 ${f}，先跑一次正常发版`)
+  }
+} else {
+  run('node', [path.join(HERE, 'release.mjs'), '--bump', bump, '--to', REPO_DIR])
+}
 const manifest = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'manifest.json'), 'utf8'))
 const TAG = manifest.version
 console.log(`→ ${OWNER}/${REPO}@${TAG}`)
@@ -39,9 +52,11 @@ if (dry) {
   process.exit(0)
 }
 
-// 2. 推送 main 与 tag
-run('git', ['-C', REPO_DIR, 'push', 'origin', 'main'])
-run('git', ['-C', REPO_DIR, 'push', 'origin', '--tags'])
+// 2. 推送 main 与 tag（--release-only 时 tag 已在远端）
+if (!releaseOnly) {
+  run('git', ['-C', REPO_DIR, 'push', 'origin', 'main'])
+  run('git', ['-C', REPO_DIR, 'push', 'origin', '--tags'])
+}
 
 // 3. 建 Release 并上传三个资产
 const token = (() => {
