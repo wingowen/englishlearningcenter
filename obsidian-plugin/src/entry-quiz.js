@@ -205,6 +205,45 @@ export const mergeReviewLog = (mineText, diskText) => {
   return { text: rows.length ? `${rows.map((r) => r.t).join('\n')}\n` : '' }
 }
 
+// 一轮要考哪些词条：到期的先考，未到期的补齐；但「今天已经判过的」默认跳过，
+// 于是中途退出再进来是接着练剩下的，而不是从头再练一遍。again=true 忽略当天过滤。
+export const pickRoundRows = (rows, opts = {}) => {
+  const now = Number.isFinite(opts.now) ? opts.now : Date.now()
+  const maxLevel = Number.isFinite(opts.maxLevel) ? opts.maxLevel : 6
+  const d0 = new Date(now)
+  d0.setHours(0, 0, 0, 0)
+  const dayStart = d0.getTime()
+  const todayEnd = dayStart + 86400000 - 1
+  const seen = new Set()
+  const uniq = []
+  for (const r of rows || []) {
+    if (!r || seen.has(r.key)) continue
+    seen.add(r.key)
+    uniq.push(r)
+  }
+  const open = uniq.filter((r) => Number(r.entry?.level || 0) < maxLevel)
+  const doneToday = (r) => {
+    const t = Date.parse(String(r.entry?.lastAt || ''))
+    return Number.isFinite(t) && t >= dayStart
+  }
+  const pool = opts.again ? open : open.filter((r) => !doneToday(r))
+  const due = pool.filter((r) => {
+    const t = Date.parse(String(r.entry?.dueAt || ''))
+    return Number.isFinite(t) && t <= todayEnd
+  })
+  const rest = pool.filter((r) => !due.includes(r))
+  const byDue = (a, b) => String(a.entry?.dueAt || '').localeCompare(String(b.entry?.dueAt || ''))
+  due.sort(byDue)
+  rest.sort(byDue)
+  return {
+    picks: [...due, ...rest],
+    dueCount: due.length,
+    total: uniq.length,
+    skipped: open.length - pool.length,
+    filling: due.length === 0,
+  }
+}
+
 // 第一步的容错解析：模型可能给 JSON，也可能就吐一行短义
 export const parseGlossText = (raw) => {
   const t = String(raw || '')

@@ -8,6 +8,7 @@ import {
   mergeMapData,
   mergeReviewLog,
   reviewLogKey,
+  pickRoundRows,
   parseGlossText,
   sanitizePack,
   axisOf,
@@ -237,6 +238,25 @@ ok(mergeReviewLog(`${l1}\n`, `${l1}\n`).text.trim().split('\n').length === 1, '�
 ok(reviewLogKey(l1) === reviewLogKey(`${l1}`), '去重键稳定')
 ok(mergeReviewLog('', '').text === '', '两边都空时输出空串')
 ok(mergeReviewLog('not json\n', '').text.trim() === 'not json', '损坏行原样保留不丢')
+
+// —— 一轮出哪些词条：今天判过的默认跳过（中断后回来是接着练）——
+const NOW = new Date(2026, 11, 19, 12, 0, 0).getTime()
+const H = 3600000
+const isoZ = (t) => new Date(t).toISOString()
+const rowsP = [
+  { key: 'a', entry: { level: 0, lastAt: isoZ(NOW - 3 * H), dueAt: isoZ(NOW + 21 * H) } },
+  { key: 'b', entry: { level: 2, lastAt: isoZ(NOW - 48 * H), dueAt: isoZ(NOW - 2 * H) } },
+  { key: 'c', entry: { level: 1, lastAt: isoZ(NOW - 24 * H), dueAt: isoZ(NOW + 48 * H) } },
+  { key: 'd', entry: { level: 6, lastAt: isoZ(NOW - 200 * H), dueAt: null } },
+  { key: 'b', entry: { level: 2, lastAt: isoZ(NOW - 48 * H), dueAt: isoZ(NOW - 2 * H) } },
+]
+const rp = pickRoundRows(rowsP, { now: NOW, maxLevel: 6 })
+ok(rp.total === 4, '重复 key 只算一次', rp.total)
+ok(rp.picks.map((r) => r.key).join('') === 'bc', '今天练过的 a 被跳过，到期的 b 排前', rp.picks.map((r) => r.key))
+ok(rp.skipped === 1 && rp.dueCount === 1, '跳过数与到期数', { skipped: rp.skipped, due: rp.dueCount })
+ok(pickRoundRows(rowsP, { now: NOW, maxLevel: 6, again: true }).picks.length === 3, 'again 时整篇重练（不跳今天）')
+const rpAll = pickRoundRows([{ key: 'x', entry: { level: 0, lastAt: isoZ(NOW), dueAt: isoZ(NOW + 24 * H) } }], { now: NOW })
+ok(rpAll.picks.length === 0 && rpAll.skipped === 1, '今天全练完就本轮为空', rpAll)
 
 // —— 第一步解析要能容错：JSON / 裸文本 / 带前缀 ——
 ok(parseGlossText('{"gloss":"明显地","axis":"程度"}').gloss === '明显地', 'JSON 短义解析')

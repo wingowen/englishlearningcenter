@@ -13,6 +13,7 @@ import {
   reviewLogKey,
   normalizeAnswer,
   parseGlossText,
+  pickRoundRows,
   posKey,
   sanitizePack,
 } from './entry-quiz.js'
@@ -2158,24 +2159,8 @@ export default class ElcPlugin extends Plugin {
     // 开一轮之前先读一遍盘：另一台刚判过的词条，这边不会当没做过再考一遍
     if (opts.fresh) await this.loadEntryProgress(true)
     const rows = await this.ensureEntryPool(item)
-    const todayEnd = startOfDay() + DAY - 1
-    // 词条表里同一个词被录了两次时只考一次
-    const seen = new Set()
-    const uniq = rows.filter((r) => {
-      if (seen.has(r.key)) return false
-      seen.add(r.key)
-      return true
-    })
-    const open = uniq.filter((r) => Number(r.entry.level || 0) < REVIEW_INTERVALS.length)
-    const due = open.filter((r) => {
-      const t = Date.parse(r.entry.dueAt || '')
-      return Number.isFinite(t) && t <= todayEnd
-    })
-    const rest = open.filter((r) => !due.includes(r))
-    const byDue = (a, b) => String(a.entry.dueAt || '').localeCompare(String(b.entry.dueAt || ''))
-    due.sort(byDue)
-    rest.sort(byDue)
-    return { picks: [...due, ...rest], dueCount: due.length, total: uniq.length, filling: due.length === 0 }
+    // 今天判过的默认不再出（中断后再进来＝接着练），again=true 时才整篇重练
+    return pickRoundRows(rows, { again: opts.again, maxLevel: REVIEW_INTERVALS.length })
   }
 
   // 单条判分：对升一档、错降一档；间隔按新档位，level 6 归档
@@ -5104,7 +5089,7 @@ class ElcView extends ItemView {
     return pool
   }
 
-  async startEntrySession(item) {
+  async startEntrySession(item, opts = {}) {
     await this.plugin.loadLibrary()
     this.mode = 'session'
     const session = {
@@ -5125,24 +5110,30 @@ class ElcView extends ItemView {
       hintOpen: true,
       sentences: {},
       from: 'entry',
+      again: !!opts.again,
       result: null,
     }
     this.session = session
     this.render()
 
-    const round = await this.plugin.entryRound(item, { fresh: true })
+    const round = await this.plugin.entryRound(item, { fresh: true, again: session.again })
     const pool = this.entryGlossPool()
     const dueKeys = new Set(round.picks.slice(0, round.dueCount).map((r) => r.key))
     const picks = round.picks
     session.filling = round.filling
     session.dueCount = round.dueCount
     session.total = round.total
+    session.skipped = round.skipped || 0
     session.pending = picks.length
+    // 今天已经判过的默认跳过：所以中断后回来是接着练，不是从头再练
     session.why = picks.length
       ? ''
       : round.total
-        ? '本篇词条已全部归档，没有待复习内容'
+        ? session.skipped
+          ? `本篇今天已经练过 ${session.skipped} 条，没有剩下没练的了`
+          : '本篇词条已全部归档，没有待复习内容'
         : '本篇还没有带释义的词条，先用「AI 挑词」补几条'
+    session.canAgain = !picks.length && session.skipped > 0
     if (!picks.length) {
       session.loading = false
       this.render()
@@ -5232,7 +5223,12 @@ class ElcView extends ItemView {
     }
     if (!s.quiz.length) {
       body.createEl('div', { cls: 'elc-empty', text: s.why || '本篇没有可考的词条' })
-      const b = body.createEl('button', { cls: 'elc-btn', text: '返回复习' })
+      const acts = body.createEl('div', { cls: 'elc-learn-acts' })
+      if (s.canAgain) {
+        const a2 = acts.createEl('button', { cls: 'elc-btn is-on', text: '今天再练一轮' })
+        a2.onclick = () => this.startEntrySession(s.item, { again: true })
+      }
+      const b = acts.createEl('button', { cls: 'elc-btn', text: '返回复习' })
       b.onclick = () => {
         this.session = null
         this.go('review')
@@ -5253,6 +5249,9 @@ class ElcView extends ItemView {
     const fill = top.createEl('i')
     fill.style.width = `${(s.idx / s.quiz.length) * 100}%`
     top.createEl('span', { cls: 'elc-rv-count', text: `${s.idx + 1}/${s.quiz.length}` })
+    if (s.skipped > 0) {
+      body.createEl('div', { cls: 'elc-rv-pending', text: `今天已经练过 ${s.skipped} 条，本轮接着练剩下的` })
+    }
     if (s.pending > 0) {
       body.createEl('div', { cls: 'elc-rv-pending', text: `还有 ${s.pending} 条在生成…` })
     }
@@ -5570,7 +5569,8 @@ class ElcView extends ItemView {
     }
     const acts = card.createEl('div', { cls: 'elc-learn-acts' })
     const again = acts.createEl('button', { cls: 'elc-btn', text: '再练一轮' })
-    again.onclick = () => this.startEntrySession(s.item)
+    // 已答过的今天默认不再出，这里显式要求整篇重练
+    again.onclick = () => this.startEntrySession(s.item, { again: true })
     const done = acts.createEl('button', { cls: 'elc-btn is-on', text: '回到复习' })
     done.onclick = () => {
       this.session = null
