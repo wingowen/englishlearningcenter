@@ -111,6 +111,34 @@ const tooClose = (a, b) => {
   return DEGREE_TOKENS.some((w) => !dx.includes(w) && y.includes(w))
 }
 
+// 一条词条记录的判分时间：lastAt 优先，其次 createdAt
+export const entryStampOf = (rec) => {
+  const t = Date.parse(String((rec && (rec.lastAt || rec.createdAt)) || ''))
+  return Number.isFinite(t) ? t : 0
+}
+
+// 两台设备各自的进度文件合并：按 key 并集，同 key 保留判分较新的那条。
+// 坚果云对 JSON 只能整文件覆盖，这里靠 lastAt 把「谁也别抹掉谁」兜住。
+export const mergeProgressData = (mine, disk) => {
+  const base = mine && mine.items ? mine : { version: 1, items: {} }
+  if (!disk || !disk.items) return { data: base, merged: 0 }
+  const items = { ...disk.items }
+  let merged = 0
+  for (const [k, rec] of Object.entries(base.items || {})) {
+    const other = items[k]
+    if (!other) {
+      items[k] = rec
+      merged += 1
+      continue
+    }
+    const a = entryStampOf(rec)
+    const b = entryStampOf(other)
+    if (a >= b) items[k] = rec
+    if (a !== b) merged += 1
+  }
+  return { data: { version: 1, items }, merged }
+}
+
 // 第一步的容错解析：模型可能给 JSON，也可能就吐一行短义
 export const parseGlossText = (raw) => {
   const t = String(raw || '')

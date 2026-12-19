@@ -221,3 +221,18 @@ ob/复习/
 6. `packSig` 升 `v4`，旧词包（无 axis/dSig）作废，首次进篇会重算；之后全命中缓存。
 
 `entryDistract` 内部仍做「不合格 → 带上用过维度/义项再要一轮 → 取两轮里较好的那一组」，不再整批重发。
+
+### 0.7 2026-12-19：多端同步不再互相覆盖（平板 vs 电脑）
+
+现象：平板上看到的复习进度和电脑不一致。排查结论——文件是同步的（`_elc/` 不在坚果云排除规则里），但三件事叠起来造成了「看起来没同步」：
+
+1. `loadEntryProgress()` 有内存缓存，全项目没有一处 `loadEntryProgress(true)`：别处同步下来的新文件即使落盘，插件仍在用旧的内存副本。
+2. `saveEntryProgress()` 整文件覆盖，而坚果云 `conflictStrategy: no-conflict-merge` 对 JSON 只能留一份 → 后写的赢，另一台这期间的判分整段消失。
+3. 坚果云 `configDirSyncMode: "none"`，`.obsidian` 完全不参与同步 → 平板上的插件本体与设置是另一份，可能还跑着旧版（旧版写 `_elc/progress.json`，新版写 `_elc/entry-progress.json`，两套数据永远对不上）。
+
+修法：
+
+1. **写盘前合并**（`mergeProgressData`，`entry-quiz.js` 纯函数）：读磁盘最新版，按 `seq::word` 求并集；同 key 比 `entryStampOf`（`lastAt` 优先、其次 `createdAt`），留判分更新的那条。两台各自离线做题也不会互相抹掉。
+2. **监听外部修改**：`vault.on('modify')` 命中 `_elc/entry-progress.json` 时（排除自己 1.5 秒内的写入）500ms 去抖后 `reloadEntryProgress()`，丢内存副本并 `render()`，同步下来即时生效。
+3. **可见性**：复习页头部一行 `词条进度更新于 12 分钟前 · 199 条词条 · 插件 v0.1.26`，旁边一个「重新载入」按钮（手动强制 `loadEntryProgress(true)`）。
+4. 平板侧：因为 `.obsidian` 不同步，插件本体必须走 BRAT 更新；版本号就显示在这一行里，可据此确认两端是不是同一版。

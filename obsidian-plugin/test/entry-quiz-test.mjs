@@ -4,6 +4,7 @@ import {
   buildEntryQuestions,
   entryContext,
   entryWordRe,
+  mergeProgressData,
   parseGlossText,
   sanitizePack,
   axisOf,
@@ -192,6 +193,16 @@ const okPack = {
 }
 const okQ = entryQuestion(item, rA, pool, okPack)
 ok(okQ.optionNotes.includes('occasionally') && okQ.optionNotes.includes('openly'), '不同维度的干扰项正常通过', okQ && okQ.optionNotes)
+
+// —— 两台设备的进度合并（坚果云整文件覆盖的兜底） ——
+const mineP = { items: { 'a::x': { word: 'x', lastAt: '2026-12-19T10:00:00Z' }, 'a::y': { word: 'y', lastAt: '2026-12-19T09:00:00Z' } } }
+const diskP = { items: { 'a::x': { word: 'x', lastAt: '2026-12-19T08:00:00Z' }, 'a::z': { word: 'z', lastAt: '2026-12-18T08:00:00Z' } } }
+const mp = mergeProgressData(mineP, diskP)
+ok(Object.keys(mp.data.items).length === 3, '并集：本机新 key 与磁盘独有 key 都保留', Object.keys(mp.data.items))
+ok(mp.data.items['a::x'].lastAt === '2026-12-19T10:00:00Z', '同 key 保留判分更新的那条', mp.data.items['a::x'])
+const mp2 = mergeProgressData({ items: { 'a::x': { lastAt: '2026-12-19T07:00:00Z' } } }, { items: { 'a::x': { lastAt: '2026-12-19T11:00:00Z' } } })
+ok(mp2.data.items['a::x'].lastAt === '2026-12-19T11:00:00Z', '磁盘更新时不回退')
+ok(mergeProgressData({ items: { 'a::x': {} } }, null).data.items['a::x'] !== undefined, '没有磁盘文件时原样返回')
 
 // —— 第一步解析要能容错：JSON / 裸文本 / 带前缀 ——
 ok(parseGlossText('{"gloss":"明显地","axis":"程度"}').gloss === '明显地', 'JSON 短义解析')

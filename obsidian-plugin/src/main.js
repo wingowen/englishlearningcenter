@@ -1,7 +1,18 @@
 import { ItemView, MarkdownRenderer, Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, requestUrl, setIcon } from 'obsidian'
 import { parseMarkdown, parseFavorites, favoritesToMarkdown, toMarkdown, slugify, setNotesBlock, setParagraphTranslation } from './parser.js'
 import { PROMPT_CATALOG, buildPrompt, scriptIssue } from './prompts.js'
-import { buildEntryQuestions, entryContext, entryWordRe, glossKey, glossOf, normalizeAnswer, parseGlossText, posKey, sanitizePack } from './entry-quiz.js'
+import {
+  buildEntryQuestions,
+  entryContext,
+  entryWordRe,
+  glossKey,
+  glossOf,
+  mergeProgressData,
+  normalizeAnswer,
+  parseGlossText,
+  posKey,
+  sanitizePack,
+} from './entry-quiz.js'
 
 const VIEW_TYPE = 'elc-center'
 
@@ -95,6 +106,19 @@ const fmtDay = (iso) => {
   if (Number.isNaN(d.getTime())) return '—'
   return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
+// 同步状态用：刚刚 / x 分钟前 / 今天 18:50 / 12-18 09:20
+const fmtAgo = (ts) => {
+  const t = Number(ts) || 0
+  if (!t) return '未知'
+  const diff = Date.now() - t
+  if (diff < 60 * 1000) return '刚刚'
+  if (diff < 60 * 60 * 1000) return `${Math.round(diff / 60000)} 分钟前`
+  const d = new Date(t)
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  const sameDay = dayKey(t) === dayKey(Date.now())
+  return sameDay ? `今天 ${hm}` : `${fmtDay(t)} ${hm}`
+}
+
 const parseJsonArray = (text) => {
   const raw = String(text || '').trim().replace(/^```(?:json)?/i, '').replace(/```$/, '').trim()
   const tryParse = (s) => {
@@ -1607,6 +1631,18 @@ export default class ElcPlugin extends Plugin {
       }),
     )
 
+    // 词条进度被外部（坚果云同步）改写时，丢掉内存副本并刷新界面
+    this.registerEvent(
+      this.app.vault.on('modify', (file) => {
+        if (file.path !== this.entryProgressPath()) return
+        if (Date.now() - (this._entrySavedAt || 0) < 1500) return
+        clearTimeout(this._entryReloadTimer)
+        this._entryReloadTimer = setTimeout(() => {
+          this.reloadEntryProgress({ silent: true })
+        }, 500)
+      }),
+    )
+
     this.addSettingTab(new ElcSettingTab(this.app, this))
   }
 
@@ -1707,13 +1743,52 @@ export default class ElcPlugin extends Plugin {
     return data
   }
 
+  // 写盘前先读磁盘上的最新版：按 seq::word 取并集，同 key 保留 lastAt 更新的那条。
+  // 这样两台设备各自离线做题、坚果云后到的那份也不会把另一台判过的记录抹掉。
+  async mergeEntryProgress(mine) {
+    let disk = null
+    try {
+      const p = this.entryProgressPath()
+      if (await this.app.vault.adapter.exists(p)) disk = JSON.parse(await this.app.vault.adapter.read(p))
+    } catch (e) {
+      disk = null
+    }
+    return mergeProgressData(mine, disk)
+  }
+
   async saveEntryProgress() {
     await this.ensureDir(this.base('_elc'))
-    await this.app.vault.adapter.write(
-      this.entryProgressPath(),
-      JSON.stringify(this.entryProgress || { version: 1, items: {} }, null, 1),
-    )
+    const { data, merged } = await this.mergeEntryProgress(this.entryProgress)
+    this.entryProgress = data
+    this._entrySavedAt = Date.now() // 自己写的，modify 事件别当成外部同步
+    await this.app.vault.adapter.write(this.entryProgressPath(), JSON.stringify(data, null, 1))
+    this._entryDiskAt = this._entrySavedAt
     this._entryStatsAt = 0
+    if (merged) console.log(`[elc] 词条进度已按 key 合并 ${merged} 条`)
+    return merged
+  }
+
+  // 磁盘上词条进度的修改时间（给界面上「进度更新于…」用）
+  async entryDiskTime() {
+    try {
+      const st = await this.app.vault.adapter.stat(this.entryProgressPath())
+      return (st && st.mtime) || this._entryDiskAt || 0
+    } catch (e) {
+      return this._entryDiskAt || 0
+    }
+  }
+
+  // 重新读盘并刷新界面：同步下来 / 手动点「重新载入」都走这里
+  async reloadEntryProgress(opts = {}) {
+    await this.loadEntryProgress(true)
+    this._entryStatsAt = 0
+    this._entryDiskAt = await this.entryDiskTime()
+    const view = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0]?.view
+    if (view && typeof view.render === 'function') {
+      if (typeof view.keepScroll === 'function') view.keepScroll()
+      view.render()
+    }
+    if (opts.notice) new Notice('已重新载入词条进度')
   }
 
   // ===== AI 词包：把词条释义统一成词典式短义 + 三个同域干扰项 =====
@@ -4848,6 +4923,25 @@ class ElcView extends ItemView {
     if (q.due.length) {
       const start = head.createEl('button', { cls: 'elc-btn is-on', text: '开始复习' })
       start.onclick = () => this.startEntrySession(q.due[0].item)
+    }
+
+    // 同步状态：这份进度文件最后一次落盘是什么时候，一眼看出坚果云有没有把它带过来
+    const meta = body.createEl('div', { cls: 'elc-rv-meta' })
+    const diskAt = await this.plugin.entryDiskTime()
+    const totalEntries = Object.keys(this.plugin.entryProgress?.items || {}).length
+    meta.createEl('span', {
+      cls: 'elc-rv-meta-t',
+      text: `词条进度更新于 ${fmtAgo(diskAt)} · ${totalEntries} 条词条 · 插件 v${this.plugin.manifest.version}`,
+    })
+    const reload = meta.createEl('button', { cls: 'elc-rv-reload', text: '重新载入' })
+    reload.onclick = async () => {
+      if (reload.disabled) return
+      reload.disabled = true
+      try {
+        await this.plugin.reloadEntryProgress({ notice: true })
+      } finally {
+        reload.disabled = false
+      }
     }
 
     const section = (title, rows, empty, mode) => {

@@ -1105,3 +1105,28 @@
   color: var(--text-faint);
 }
 .elc-q-hintbtn.is-busy { opacity: .6; }
+
+/* 复习页：同步状态行 */
+.elc-rv-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: -2px 0 10px;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.elc-rv-meta-t { opacity: .85; }
+.elc-rv-reload {
+  height: auto;
+  padding: 1px 8px;
+  font-size: 11px;
+  line-height: 1.6;
+  border-radius: 999px;
+  border: 1px solid var(--background-modifier-border);
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+.elc-rv-reload:hover { color: var(--text-normal); border-color: var(--text-faint); }
+.elc-rv-reload:disabled { opacity: .5; }
