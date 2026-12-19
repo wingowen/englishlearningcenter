@@ -139,6 +139,72 @@ export const mergeProgressData = (mine, disk) => {
   return { data: { version: 1, items }, merged }
 }
 
+// 缓存类文件（entry-pack / entry-explain / progress）的写前合并：
+// 按 key 取并集，同 key 取时间戳较新的那条；drop 是本端刚删掉的 key
+// （用户点「重出」时），别让盘上的旧版复活。
+export const mergeMapData = (mine, disk, opts = {}) => {
+  const field = opts.field || 'at'
+  const drop = opts.drop instanceof Set ? opts.drop : new Set(opts.drop || [])
+  const base = mine && mine.items ? mine : { version: 1, items: {} }
+  if (!disk || !disk.items) return { data: base, merged: 0 }
+  const stamp = (rec) => {
+    const t = Date.parse(String((rec && rec[field]) || ''))
+    return Number.isFinite(t) ? t : 0
+  }
+  const items = {}
+  for (const [k, rec] of Object.entries(disk.items)) if (!drop.has(k)) items[k] = rec
+  for (const [k, rec] of Object.entries(base.items || {})) {
+    const other = items[k]
+    if (!other || stamp(rec) >= stamp(other)) items[k] = rec
+  }
+  let merged = drop.size
+  for (const [k, rec] of Object.entries(items)) if (base.items[k] !== rec) merged += 1
+  return { data: { ...disk, ...base, version: base.version || disk.version || 1, items }, merged }
+}
+
+// 复习日志的一行去重键：同一条记录（同 id）只留一条。
+// 老记录没有 id，就按整行原文比，只吃掉「合并/复制」造成的完全重复行。
+export const reviewLogKey = (line) => {
+  const t = String(line || '').trim()
+  if (!t) return ''
+  let o = null
+  try {
+    o = JSON.parse(t)
+  } catch (e) {
+    return `raw:${t}`
+  }
+  if (o && typeof o === 'object' && o.id) return `id:${o.id}`
+  return `raw:${t}`
+}
+
+// 复习日志的写前合并：两边行取并集、按 at 时间排序。
+// 坚果云整文件覆盖时，这样不会把另一台追加的行抹掉，也不会出现重复行。
+export const mergeReviewLog = (mineText, diskText) => {
+  const rows = []
+  const seen = new Set()
+  const push = (text) => {
+    for (const raw of String(text || '').split('\n')) {
+      const t = raw.trim()
+      if (!t) continue
+      const k = reviewLogKey(t)
+      if (!k || seen.has(k)) continue
+      seen.add(k)
+      let at = 0
+      try {
+        const v = Date.parse(JSON.parse(t).at || '')
+        if (Number.isFinite(v)) at = v
+      } catch (e) {
+        at = 0
+      }
+      rows.push({ t, at })
+    }
+  }
+  push(diskText)
+  push(mineText)
+  rows.sort((a, b) => a.at - b.at)
+  return { text: rows.length ? `${rows.map((r) => r.t).join('\n')}\n` : '' }
+}
+
 // 第一步的容错解析：模型可能给 JSON，也可能就吐一行短义
 export const parseGlossText = (raw) => {
   const t = String(raw || '')

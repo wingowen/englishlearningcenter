@@ -8,6 +8,9 @@ import {
   glossKey,
   glossOf,
   mergeProgressData,
+  mergeMapData,
+  mergeReviewLog,
+  reviewLogKey,
   normalizeAnswer,
   parseGlossText,
   posKey,
@@ -1683,6 +1686,18 @@ export default class ElcPlugin extends Plugin {
     return `${this.base('_elc')}/review-log.jsonl`
   }
 
+  // 写前统一从磁盘读一遍：多端同步能不能兜住覆盖，全靠这里「先读后写」
+  async readJsonFile(path) {
+    try {
+      if (!(await this.app.vault.adapter.exists(path))) return null
+      const j = JSON.parse(await this.app.vault.adapter.read(path))
+      return j && typeof j === 'object' ? j : null
+    } catch (e) {
+      console.warn('[elc] 读取失败', path, e)
+      return null
+    }
+  }
+
   async loadProgress(force = false) {
     if (!force && this.progress) return this.progress
     let data = { version: 1, items: {} }
@@ -1701,10 +1716,13 @@ export default class ElcPlugin extends Plugin {
 
   async saveProgress() {
     await this.ensureDir(this.base('_elc'))
-    await this.app.vault.adapter.write(
-      this.progressPath(),
-      JSON.stringify(this.progress || { version: 1, items: {} }, null, 1),
-    )
+    const mine = this.progress || { version: 1, items: {} }
+    const { data, merged } = mergeMapData(mine, await this.readJsonFile(this.progressPath()), {
+      field: 'lastAt',
+    })
+    this.progress = data
+    await this.app.vault.adapter.write(this.progressPath(), JSON.stringify(data, null, 1))
+    if (merged) console.log(`[elc] 篇级进度已按 key 合并 ${merged} 条`)
   }
 
   progressKey(item) {
@@ -1739,6 +1757,8 @@ export default class ElcPlugin extends Plugin {
     } catch (e) {
       console.warn('[elc] 词条进度读取失败', e)
     }
+    // 强制重读时跟内存里的合并，别把本轮刚判完还没落盘的那几条冲掉
+    if (force && this.entryProgress) data = mergeProgressData(this.entryProgress, data).data
     this.entryProgress = data
     return data
   }
@@ -1746,14 +1766,7 @@ export default class ElcPlugin extends Plugin {
   // 写盘前先读磁盘上的最新版：按 seq::word 取并集，同 key 保留 lastAt 更新的那条。
   // 这样两台设备各自离线做题、坚果云后到的那份也不会把另一台判过的记录抹掉。
   async mergeEntryProgress(mine) {
-    let disk = null
-    try {
-      const p = this.entryProgressPath()
-      if (await this.app.vault.adapter.exists(p)) disk = JSON.parse(await this.app.vault.adapter.read(p))
-    } catch (e) {
-      disk = null
-    }
-    return mergeProgressData(mine, disk)
+    return mergeProgressData(mine, await this.readJsonFile(this.entryProgressPath()))
   }
 
   async saveEntryProgress() {
@@ -1796,8 +1809,8 @@ export default class ElcPlugin extends Plugin {
     return `${this.base('_elc')}/entry-pack.json`
   }
 
-  async loadEntryPack() {
-    if (this.entryPack) return this.entryPack
+  async loadEntryPack(force = false) {
+    if (!force && this.entryPack) return this.entryPack
     let data = { version: 1, items: {} }
     try {
       const p = this.entryPackPath()
@@ -1808,16 +1821,23 @@ export default class ElcPlugin extends Plugin {
     } catch (e) {
       console.warn('[elc] 词包读取失败', e)
     }
+    if (force && this.entryPack) data = mergeMapData(this.entryPack, data).data
     this.entryPack = data
     return data
   }
 
-  async saveEntryPack() {
+  // 写前先读盘合并：另一台刚出的短义/干扰项不会被这一台的旧缓存盖掉
+  async saveEntryPack(opts = {}) {
     await this.ensureDir(this.base('_elc'))
-    await this.app.vault.adapter.write(
-      this.entryPackPath(),
-      JSON.stringify(this.entryPack || { version: 1, items: {} }, null, 1),
+    const { data, merged } = mergeMapData(
+      this.entryPack || { version: 1, items: {} },
+      await this.readJsonFile(this.entryPackPath()),
+      { drop: opts.drop },
     )
+    this.entryPack = data
+    await this.app.vault.adapter.write(this.entryPackPath(), JSON.stringify(data, null, 1))
+    if (merged) console.log(`[elc] 词包已按 key 合并 ${merged} 条`)
+    return merged
   }
 
   // 释义/词性变了就重算这个词条；PACK_VERSION 变更会整体重算（提示词规则升级时用）
@@ -1837,8 +1857,8 @@ export default class ElcPlugin extends Plugin {
     return `${this.base('_elc')}/entry-explain.json`
   }
 
-  async loadEntryExplain() {
-    if (this.entryExplain) return this.entryExplain
+  async loadEntryExplain(force = false) {
+    if (!force && this.entryExplain) return this.entryExplain
     let data = { version: 1, items: {} }
     try {
       const p = this.entryExplainPath()
@@ -1849,21 +1869,27 @@ export default class ElcPlugin extends Plugin {
     } catch (e) {
       console.warn('[elc] 解析缓存读取失败', e)
     }
+    if (force && this.entryExplain) data = mergeMapData(this.entryExplain, data).data
     this.entryExplain = data
     return data
   }
 
+  // 同上：解析缓存也写前合并，另一台刚解析过的条目不会丢
   async saveEntryExplain() {
     await this.ensureDir(this.base('_elc'))
-    await this.app.vault.adapter.write(
-      this.entryExplainPath(),
-      JSON.stringify(this.entryExplain || { version: 1, items: {} }, null, 1),
+    const { data, merged } = mergeMapData(
+      this.entryExplain || { version: 1, items: {} },
+      await this.readJsonFile(this.entryExplainPath()),
     )
+    this.entryExplain = data
+    await this.app.vault.adapter.write(this.entryExplainPath(), JSON.stringify(data, null, 1))
+    if (merged) console.log(`[elc] 解析缓存已按 key 合并 ${merged} 条`)
+    return merged
   }
 
   // 只由用户在答题后点「AI 解析」触发；同词同四个选项复用缓存
   async explainEntry(q, picked = '') {
-    const data = await this.loadEntryExplain()
+    const data = await this.loadEntryExplain(true)
     const sig = [q.word, q.answer, [...(q.options || [])].sort().join('/')].join('|')
     const hit = data.items[q.key]
     if (hit && hit.sig === sig && hit.text) return hit.text
@@ -1893,7 +1919,7 @@ export default class ElcPlugin extends Plugin {
 
   // 本篇正文里实在找不到该词的原句时，借 AI 造一句（仍是人工触发，结果缓存）
   async aiEntrySentence(q) {
-    const data = await this.loadEntryExplain()
+    const data = await this.loadEntryExplain(true)
     const key = `${q.key}#s`
     const sig = [q.word, q.answer].join('|')
     const hit = data.items[key]
@@ -1936,7 +1962,8 @@ export default class ElcPlugin extends Plugin {
     const packs = opts.packs || new Map()
     const onBatch = opts.onBatch
     const onProgress = opts.onProgress
-    const data = await this.loadEntryPack()
+    // 一轮开始先读一遍盘：同步下来的短义/干扰项直接复用，不用重新请求
+    const data = await this.loadEntryPack(true)
     const need = []
     const needD = []
     const ready = []
@@ -2011,7 +2038,7 @@ export default class ElcPlugin extends Plugin {
     } catch (e) {
       console.warn('[elc] 重出失败', e)
     }
-    await this.saveEntryPack()
+    await this.saveEntryPack({ drop: [row.key] })
     return packs.get(row.key) || null
   }
 
@@ -2206,7 +2233,9 @@ export default class ElcPlugin extends Plugin {
   }
 
   // 本轮要考的词条：本篇全部未归档词条，到期排前面；不设题量上限
-  async entryRound(item) {
+  async entryRound(item, opts = {}) {
+    // 开一轮之前先读一遍盘：另一台刚判过的词条，这边不会当没做过再考一遍
+    if (opts.fresh) await this.loadEntryProgress(true)
     const rows = await this.ensureEntryPool(item)
     const todayEnd = startOfDay() + DAY - 1
     // 词条表里同一个词被录了两次时只考一次
@@ -2230,7 +2259,8 @@ export default class ElcPlugin extends Plugin {
 
   // 单条判分：对升一档、错降一档；间隔按新档位，level 6 归档
   async gradeEntry(key, ok, kind = '') {
-    const data = await this.loadEntryProgress()
+    // 判分前先读盘：同一条词条另一台也可能刚判过，档位要基于最新的那条算
+    const data = await this.loadEntryProgress(true)
     const rec = data.items[key]
     if (!rec) return null
     const prevLevel = Number(rec.level || 0)
@@ -2296,7 +2326,8 @@ export default class ElcPlugin extends Plugin {
   }
 
   async updateProgress(item, patch) {
-    const data = await this.loadProgress()
+    // 先读盘再改：篇级进度也是一次 read-modify-write，不能拿内存里的旧版去覆盖
+    const data = await this.loadProgress(true)
     const key = this.progressKey(item)
     const prev = data.items[key] || {}
     data.items[key] = {
@@ -2389,7 +2420,10 @@ export default class ElcPlugin extends Plugin {
       await this.ensureDir(this.base('_elc'))
       let prev = ''
       if (await this.app.vault.adapter.exists(p)) prev = await this.app.vault.adapter.read(p)
-      await this.app.vault.adapter.write(p, `${prev}${JSON.stringify(entry)}\n`)
+      // 并集写回：另一台这期间追加的行不会被整文件覆盖抹掉，重复行也只留一条
+      const row = { ...entry, id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` }
+      const { text } = mergeReviewLog(`${JSON.stringify(row)}\n`, prev)
+      await this.app.vault.adapter.write(p, text)
     } catch (e) {
       console.warn('[elc] 复习日志写入失败', e)
     }
@@ -2399,7 +2433,8 @@ export default class ElcPlugin extends Plugin {
     try {
       const p = this.reviewLogPath()
       if (!(await this.app.vault.adapter.exists(p))) return []
-      return (await this.app.vault.adapter.read(p))
+      const { text } = mergeReviewLog('', await this.app.vault.adapter.read(p))
+      return text
         .split('\n')
         .filter(Boolean)
         .map((l) => {
@@ -5037,7 +5072,7 @@ class ElcView extends ItemView {
     this.session = session
     this.render()
 
-    const round = await this.plugin.entryRound(item)
+    const round = await this.plugin.entryRound(item, { fresh: true })
     const pool = this.entryGlossPool()
     const dueKeys = new Set(round.picks.slice(0, round.dueCount).map((r) => r.key))
     const picks = round.picks

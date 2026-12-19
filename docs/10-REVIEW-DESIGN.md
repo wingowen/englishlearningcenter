@@ -236,3 +236,24 @@ ob/复习/
 2. **监听外部修改**：`vault.on('modify')` 命中 `_elc/entry-progress.json` 时（排除自己 1.5 秒内的写入）500ms 去抖后 `reloadEntryProgress()`，丢内存副本并 `render()`，同步下来即时生效。
 3. **可见性**：复习页头部一行 `词条进度更新于 12 分钟前 · 199 条词条 · 插件 v0.1.26`，旁边一个「重新载入」按钮（手动强制 `loadEntryProgress(true)`）。
 4. 平板侧：因为 `.obsidian` 不同步，插件本体必须走 BRAT 更新；版本号就显示在这一行里，可据此确认两端是不是同一版。
+
+### 0.8 2026-12-19：`_elc/` 全部改成「先读盘、再合并、后写」
+
+坚果云是 WebDAV 客户端（`createWriteStream` → 整文件 PUT、`getFileContents` → GET），是**文件级**传输，没有字符级/块级增量，冲突策略也只能在插件这一层做。所以同步的正确姿势不是换传输工具，而是**每次编辑前先把盘上的最新版读进来合并**：只要读到的和判分用到的是同一份，就不会互相覆盖。
+
+| 文件 | 写前合并方式 | 同 key 冲突取谁 |
+|---|---|---|
+| `entry-progress.json` | `mergeProgressData`，按 `seq::word` 并集 | `lastAt` 更新的 |
+| `progress.json`（篇级） | `mergeMapData({field:'lastAt'})` | `lastAt` 更新的 |
+| `entry-pack.json` | `mergeMapData`，按词条 key 并集 | `at` 更新的 |
+| `entry-explain.json` | `mergeMapData`，按 `key`/`key#s` 并集 | `at` 更新的 |
+| `review-log.jsonl` | `mergeReviewLog`，行并集 + 按 `at` 排序 | 按 `id` 去重，无 `id` 的老行按整行原文去重 |
+
+配套：
+
+1. **每次读都带 force**：开一轮复习（`entryRound({fresh:true})`）、起出题流（`entryPackStream` 首次 `loadEntryPack(true)`）、点 AI 解析/例句（`loadEntryExplain(true)`）、判分（`gradeEntry`）、改篇状态（`updateProgress`）都先读盘。
+2. **force 读也不丢内存**：`loadEntryProgress/EntryPack/EntryExplain(true)` 把磁盘合并回内存，不直接替换——否则本轮刚算出来、还没落盘的那几条会被冲掉。
+3. **删除要留墓碑**：用户点「重出」会先删掉该词的词包，`saveEntryPack({drop:[key]})` 把这批 key 传进合并函数，避免盘上的旧词包被复活。
+4. **日志行加 `id`**：`Date.now()+随机` 后缀，合并时按 `id` 去重；同一毫秒内连判两次也不会被误合并。
+5. **代价**：每次判分/每次出题都多读一次盘（词条进度 66 KB、词包 42 KB，几毫秒），换来「不可能因为同步晚一步就丢记录」。
+6. 还没做、也不打算做：`conflictStrategy` 从 `no-conflict-merge` 改 `diff3`。那是文本级合并，对 JSON 反而会拼出坏文件；合并做在数据层才是对的。

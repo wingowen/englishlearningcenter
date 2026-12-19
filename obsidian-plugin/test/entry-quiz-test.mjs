@@ -5,6 +5,9 @@ import {
   entryContext,
   entryWordRe,
   mergeProgressData,
+  mergeMapData,
+  mergeReviewLog,
+  reviewLogKey,
   parseGlossText,
   sanitizePack,
   axisOf,
@@ -203,6 +206,37 @@ ok(mp.data.items['a::x'].lastAt === '2026-12-19T10:00:00Z', '同 key 保留判�
 const mp2 = mergeProgressData({ items: { 'a::x': { lastAt: '2026-12-19T07:00:00Z' } } }, { items: { 'a::x': { lastAt: '2026-12-19T11:00:00Z' } } })
 ok(mp2.data.items['a::x'].lastAt === '2026-12-19T11:00:00Z', '磁盘更新时不回退')
 ok(mergeProgressData({ items: { 'a::x': {} } }, null).data.items['a::x'] !== undefined, '没有磁盘文件时原样返回')
+
+// —— 缓存类文件的写前合并（entry-pack / entry-explain / progress）——
+const mineC = { version: 1, items: { k1: { gloss: '旧的', at: '2026-12-19T07:00:00Z' }, k2: { gloss: '本机新', at: '2026-12-19T12:00:00Z' } } }
+const diskC = { version: 1, items: { k1: { gloss: '磁盘新', at: '2026-12-19T11:00:00Z' }, k3: { gloss: '另一台', at: '2026-12-19T09:00:00Z' } } }
+const mc = mergeMapData(mineC, diskC)
+ok(Object.keys(mc.data.items).length === 3, '缓存并集：本机独有 + 磁盘独有都留着', Object.keys(mc.data.items))
+ok(mc.data.items.k1.gloss === '磁盘新', '同 key 取 at 较新的那条', mc.data.items.k1)
+ok(mc.data.items.k2.gloss === '本机新', '本机更新时不回退', mc.data.items.k2)
+ok(mc.merged === 2, '合并条数按实际改动算', mc.merged)
+const drop = mergeMapData({ version: 1, items: {} }, diskC, { drop: ['k1'] })
+ok(drop.data.items.k1 === undefined && drop.data.items.k3, 'drop 的 key 不被盘上旧版复活', Object.keys(drop.data.items))
+const lastAtMerge = mergeMapData(
+  { items: { s1: { lastAt: '2026-12-19T08:00:00Z' } } },
+  { items: { s1: { lastAt: '2026-12-19T09:00:00Z' } } },
+  { field: 'lastAt' },
+)
+ok(lastAtMerge.data.items.s1.lastAt === '2026-12-19T09:00:00Z', '篇级进度按 lastAt 取新', lastAtMerge.data.items.s1)
+ok(mergeMapData({ items: {} }, null).merged === 0, '没有磁盘文件时不算合并')
+
+// —— 复习日志：行并集 + 去重 + 按时间排序 ——
+const l1 = '{"at":"2026-12-19T10:00:00Z","kind":"entry","seq":"4-4-1","word":"rub","ok":true}'
+const l2 = '{"at":"2026-12-19T10:05:00Z","kind":"entry","seq":"4-4-1","word":"rob","ok":false}'
+const l3 = '{"at":"2026-12-19T10:03:00Z","kind":"article","key":"4-4-2","title":"x"}'
+const ml = mergeReviewLog(`${l2}\n`, `${l1}\n${l3}\n`)
+const mlLines = ml.text.trim().split('\n')
+ok(mlLines.length === 3, '日志并集：两边行都留', mlLines.length)
+ok(mlLines[0] === l1 && mlLines[1] === l3 && mlLines[2] === l2, '按 at 时间排序', mlLines)
+ok(mergeReviewLog(`${l1}\n`, `${l1}\n`).text.trim().split('\n').length === 1, '同一行不重复')
+ok(reviewLogKey(l1) === reviewLogKey(`${l1}`), '去重键稳定')
+ok(mergeReviewLog('', '').text === '', '两边都空时输出空串')
+ok(mergeReviewLog('not json\n', '').text.trim() === 'not json', '损坏行原样保留不丢')
 
 // —— 第一步解析要能容错：JSON / 裸文本 / 带前缀 ——
 ok(parseGlossText('{"gloss":"明显地","axis":"程度"}').gloss === '明显地', 'JSON 短义解析')
