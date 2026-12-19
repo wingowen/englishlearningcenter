@@ -54,6 +54,8 @@ const DEFAULT_SETTINGS = {
   ttsRate: '+0%',
   notesCollapsed: false,
   qaCollapsed: true,
+  qaLinked: false,
+  entrySpeak: false,
   vocabCollapsed: true,
   cardsCollapsed: true,
 }
@@ -546,87 +548,6 @@ class WordModal extends Modal {
   }
 }
 
-
-class QaModal extends Modal {
-  constructor(app, plugin, item, opts = {}) {
-    super(app)
-    this.plugin = plugin
-    this.item = item
-    this.sel = String(opts.selection || '')
-    this.thread = []
-  }
-
-  onOpen() {
-    const { contentEl } = this
-    contentEl.addClass('elc-qa-modal')
-    contentEl.createEl('div', { cls: 'elc-modal-word', text: 'AI 快速问答' })
-    contentEl.createEl('div', { cls: 'elc-import-hint', text: `材料：${(this.item && this.item.title) || ''}` })
-    if (this.sel) {
-      const chip = contentEl.createEl('div', { cls: 'elc-qa-modal-chip', text: this.sel.replace(/\n/g, ' ') })
-      chip.title = this.sel
-    }
-    const list = contentEl.createEl('div', { cls: 'elc-qa-modal-list' })
-    const wrap = contentEl.createEl('div', { cls: 'elc-qa-inputwrap' })
-    const input = wrap.createEl('textarea', { cls: 'elc-qa-input' })
-    input.rows = 2
-    input.placeholder = '问点什么…（⌘/Ctrl + Enter 发送）'
-    const send = wrap.createEl('button', { cls: 'elc-btn is-on elc-qa-send', text: '问' })
-    const state = contentEl.createEl('div', { cls: 'elc-qa-modal-state' })
-
-    const draw = () => {
-      list.empty()
-      for (const c of this.thread) {
-        const row = list.createEl('div', { cls: 'elc-qa-item' })
-        const q = row.createEl('div', { cls: 'elc-qa-q' })
-        if (c.sel) q.createEl('span', { cls: 'elc-qa-ref', text: `「${c.sel.slice(0, 26)}${c.sel.length > 26 ? '…' : ''}」` })
-        q.createEl('span', { text: c.q })
-        const a = row.createEl('div', { cls: 'elc-qa-a' })
-        if (c.err) a.createEl('div', { cls: 'elc-qa-err', text: `出错了：${c.err}` })
-        else if (!c.a) a.createEl('div', { cls: 'elc-qa-wait', text: '思考中…' })
-        else MarkdownRenderer.render(this.app, c.a, a, (this.item && this.item.path) || '', this).catch(() => a.setText(c.a))
-      }
-      list.scrollTop = list.scrollHeight
-    }
-
-    const ask = async () => {
-      const q = input.value.trim()
-      if (!q) return
-      if (!this.plugin.settings.aiKey) return new Notice('先在设置里填 API Key 与模型')
-      const entry = { q, a: '', err: '', sel: this.sel }
-      this.thread.push(entry)
-      input.value = ''
-      draw()
-      send.disabled = true
-      state.setText('思考中…')
-      try {
-        entry.a = await this.plugin.quickAsk(this.item, q, {
-          selection: entry.sel,
-          history: this.thread.slice(0, -1),
-        })
-        state.setText('')
-      } catch (e) {
-        entry.err = String((e && e.message) || e)
-        state.setText('出错了')
-      } finally {
-        send.disabled = false
-        draw()
-      }
-    }
-
-    send.onclick = ask
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-        e.preventDefault()
-        ask()
-      }
-    })
-    setTimeout(() => input.focus(), 60)
-  }
-
-  onClose() {
-    this.contentEl.empty()
-  }
-}
 
 class AddVocabModal extends Modal {
   constructor(app, plugin, article, word, context, onSaved, opts = {}) {
@@ -3795,6 +3716,7 @@ class ElcView extends ItemView {
     this.root.style.userSelect = 'text'
     this.root.style.webkitUserSelect = 'text'
     this.mountSelectionTip()
+    this.registerDomEvent(document, 'keydown', (e) => this.onGlobalKey(e))
     await this.render()
   }
 
@@ -4054,17 +3976,109 @@ class ElcView extends ItemView {
     }).open()
   }
 
-  // 复习页右下角的问答入口：只针对当前这道题
-  renderEntryQaFab(body) {
-    const fab = body.createEl('button', { cls: 'elc-qa-fab', text: 'AI 问答' })
+  // 复习页的浮动面板：跟文章页同一套 `.elc-float` 小窗，只是只有 AI 问答
+  renderReviewFloats(it) {
+    document.querySelectorAll('.elc-float-stack').forEach((el) => el.remove())
+    const stack = document.body.createEl('div', { cls: 'elc-float-stack' })
+    this.renderQaFloat(stack, it, { review: true })
+  }
+
+  // 关联当前题时要带给 AI 的上下文：拼写题没答之前不能把答案词带进去
+  reviewQaContext() {
     const s = this.session
     const q = s && s.quiz ? s.quiz[s.idx] : null
-    fab.onclick = () => {
-      const sel = q
-        ? `${q.word}${q.pos ? ` (${q.pos})` : ''}${q.ctx && q.ctx[0] ? `\n原句：${q.ctx[0].en}` : ''}`
-        : ''
-      new QaModal(this.app, this.plugin, (s && s.item) || this.current, { selection: sel }).open()
+    if (!q) return ''
+    const revealed = !!s.answered || q.kind === 'mc'
+    const parts = []
+    if (revealed && q.word) parts.push(`${q.word}${q.pos ? ` (${q.pos})` : ''}`)
+    else if (q.prompt) parts.push(`题干：${q.prompt}`)
+    if (q.ctx && q.ctx[0] && q.ctx[0].en) parts.push(`原句：${q.ctx[0].en}`)
+    return parts.join('\n')
+  }
+
+  // 复习题上手动听单词（拼写题的答案就是这个单词，不给发音）
+  async speakWord(text) {
+    const word = String(text || '').trim()
+    if (!word) return
+    const voice = this.plugin.settings.ttsVoiceEn || 'en-GB-SoniaNeural'
+    try {
+      const url = await this.plugin.ttsUrl(word, voice)
+      const a = new Audio(url)
+      this.ttsAudio = a
+      const clear = () => {
+        if (this.ttsAudio === a) this.ttsAudio = null
+      }
+      a.onended = clear
+      a.onerror = clear
+      await a.play()
+      return
+    } catch (e) {
+      this.ttsAudio = null
     }
+    await this.sayText(word, 'en-US')
+  }
+
+  // 当前默认英文音色的中文名，给按钮的 title 用
+  spokenVoiceName() {
+    const v = this.plugin.settings.ttsVoiceEn || 'en-GB-SoniaNeural'
+    const map = {
+      'en-GB-SoniaNeural': 'Sonia · 英音女声',
+      'en-GB-RyanNeural': 'Ryan · 英音男声',
+      'en-US-AriaNeural': 'Aria · 美音女声',
+      'en-US-GuyNeural': 'Guy · 美音男声',
+    }
+    return map[v] || v
+  }
+
+  // 复习模式下按设置自动读单词：一题只读一次，重绘不重播
+  maybeAutoSpeak() {
+    const s = this.session
+    if (!s || s.mode !== 'entry' || s.loading) return
+    if (!this.plugin.settings.entrySpeak) return
+    const q = s.quiz[s.idx]
+    // 拼写题的答案就是这个词，不能自动报
+    if (!q || q.kind !== 'mc' || !q.word) return
+    if (s.spokeIdx === s.idx) return
+    s.spokeIdx = s.idx
+    this.speakWord(q.word)
+  }
+
+  // 键盘：1–4 选选项、Enter 下一题（只在词条复习里，且焦点不在输入框）
+  onGlobalKey(e) {
+    const s = this.session
+    if (!s || s.mode !== 'entry' || this.mode !== 'session') return
+    // 只在复习页是当前活动页时接管按键，别抢别的标签页的输入
+    if (this.app.workspace.activeLeaf && this.app.workspace.activeLeaf !== this.leaf) return
+    const el = e.target
+    const tag = (el && el.tagName) || ''
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (el && el.isContentEditable)) return
+    if (e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.key === 'Enter') {
+      if (!s.answered || s.loading) return
+      e.preventDefault()
+      this.nextEntry()
+      return
+    }
+    if (s.answered || s.loading || s.picked) return
+    const i = ['1', '2', '3', '4'].indexOf(e.key)
+    if (i < 0) return
+    const q = s.quiz[s.idx]
+    if (!q || q.kind !== 'mc' || !q.options || !q.options[i]) return
+    e.preventDefault()
+    const id = 'ABCD'[i]
+    s.picked = id
+    this.settleEntry(id === q.answer)
+  }
+
+  nextEntry() {
+    const s = this.session
+    if (!s) return
+    s.idx += 1
+    s.picked = null
+    s.answered = null
+    s.typed = ''
+    this.keepScroll()
+    this.render()
   }
 
   openAddVocab(word = '', context = '') {
@@ -4657,8 +4671,9 @@ class ElcView extends ItemView {
     }
   }
 
-  renderQaFloat(stack, it) {
+  renderQaFloat(stack, it, opts = {}) {
     const s = this.plugin.settings
+    const review = !!opts.review
     const panel = stack.createEl('div', { cls: 'elc-float elc-qa' })
     panel.dataset.kind = 'qa'
     if (s.qaCollapsed) panel.addClass('is-collapsed')
@@ -4671,11 +4686,51 @@ class ElcView extends ItemView {
     const box = panel.createEl('div', { cls: 'elc-notes-body' })
     const thread = box.createEl('div', { cls: 'elc-qa-thread is-hidden' })
     const chip = box.createEl('div', { cls: 'elc-qa-chip is-hidden' })
+    // 复习页：默认不带当前题，可以手动打开「关联当前题」
+    let linkRow = null
+    if (review) {
+      linkRow = box.createEl('div', { cls: 'elc-qa-linkrow' })
+      const lb = linkRow.createEl('button', {
+        cls: `elc-qa-link${s.qaLinked ? ' is-on' : ''}`,
+        text: s.qaLinked ? '关联当前题：开' : '关联当前题：关',
+      })
+      lb.title = '打开后提问会带上当前这道题的单词、词性与原句'
+      lb.onclick = async (e) => {
+        e.stopPropagation()
+        this.plugin.settings.qaLinked = !this.plugin.settings.qaLinked
+        await this.plugin.saveSettings()
+        this.keepScroll()
+        this.render()
+      }
+      const note = linkRow.createEl('span', { cls: 'elc-qa-linknote', text: '' })
+      note.setText(s.qaLinked ? this.reviewQaContext() || '（当前没有题目）' : '')
+    }
     const wrap = box.createEl('div', { cls: 'elc-qa-inputwrap' })
     const input = wrap.createEl('textarea', { cls: 'elc-qa-input' })
     input.rows = 2
     input.placeholder = '问点什么…（⌘/Ctrl + Enter 发送）'
     const send = wrap.createEl('button', { cls: 'elc-btn is-on elc-qa-send', text: '问' })
+    // 复习页每答一题都会重绘，把没发出去的草稿和焦点接回来
+    const draftKey = it.path || it.title || 'x'
+    if (this._qaDraft && this._qaDraft.key === draftKey) input.value = this._qaDraft.text
+    input.oninput = () => {
+      this._qaDraft = { key: draftKey, text: input.value }
+    }
+    if (this._qaFocusKey === draftKey) {
+      setTimeout(() => {
+        input.focus()
+        const n = input.value.length
+        try {
+          input.setSelectionRange(n, n)
+        } catch (e) {}
+      }, 0)
+    }
+    input.addEventListener('focus', () => {
+      this._qaFocusKey = draftKey
+    })
+    input.addEventListener('blur', () => {
+      if (this._qaFocusKey === draftKey) this._qaFocusKey = ''
+    })
 
     const setFold = async (collapsed) => {
       panel.toggleClass('is-collapsed', collapsed)
@@ -4724,9 +4779,12 @@ class ElcView extends ItemView {
       if (!q) return
       if (!this.plugin.settings.aiKey) return new Notice('先在设置里填 API Key 与模型')
       const list = this.qaThread(it)
-      const entry = { q, a: '', err: '', sel: this._qaSel || '' }
+      // 复习页只有打开「关联当前题」才带上下文，否则当普通提问
+      const sel = review ? (this.plugin.settings.qaLinked ? this.reviewQaContext() : '') : this._qaSel || ''
+      const entry = { q, a: '', err: '', sel }
       list.push(entry)
       input.value = ''
+      if (this._qaDraft && this._qaDraft.key === draftKey) this._qaDraft = { key: draftKey, text: '' }
       this._qaSel = ''
       renderChip()
       renderThread()
@@ -5214,6 +5272,17 @@ class ElcView extends ItemView {
           : '短义与干扰项都来自本地词库',
       },
     })
+    // 发音：选择题的词就在题面上，直接听；拼写题答完才给（否则等于报答案）
+    if (q.word && (q.kind === 'mc' || s.answered)) {
+      const sb = tagRow.createEl('button', { cls: 'elc-q-speak', text: '🔊' })
+      const voice = this.spokenVoiceName()
+      sb.title = `听「${q.word}」${voice ? ` · ${voice}` : ''}`
+      sb.onclick = (e) => {
+        e.stopPropagation()
+        sb.addClass('is-busy')
+        this.speakWord(q.word).finally(() => sb.removeClass('is-busy'))
+      }
+    }
     if (!s.answered && s.rowOf && s.rowOf.get(q.key)) {
       const regen = s.regenKey === q.key
       const rb = tagRow.createEl('button', {
@@ -5368,6 +5437,7 @@ class ElcView extends ItemView {
           }
         }
       })
+      if (!answered) card.createEl('div', { cls: 'elc-q-keys', text: '键盘：1–4 直接选，答完按 Enter 进入下一题' })
     } else {
       const form = card.createEl('div', { cls: 'elc-spell' })
       const input = form.createEl('input', { cls: 'elc-spell-input' })
@@ -5469,16 +5539,10 @@ class ElcView extends ItemView {
     }
     const next = actions.createEl('button', {
       cls: 'elc-btn is-on',
-      text: s.idx + 1 >= s.quiz.length ? '查看结果' : '下一题',
+      text: s.idx + 1 >= s.quiz.length ? '查看结果 ⏎' : '下一题 ⏎',
     })
-    next.onclick = () => {
-      s.idx += 1
-      s.picked = null
-      s.answered = null
-      s.typed = ''
-      this.keepScroll()
-      this.render()
-    }
+    next.title = '按 Enter 也可以'
+    next.onclick = () => this.nextEntry()
   }
 
   renderEntryResult(body) {
@@ -5553,7 +5617,10 @@ class ElcView extends ItemView {
     if (!s) return this.go('review')
     if (s.mode === 'entry') {
       await this.renderEntrySession(body)
-      this.renderEntryQaFab(body)
+      if (this.session === s) {
+        this.renderReviewFloats(s.item)
+        this.maybeAutoSpeak()
+      }
       return
     }
     const { item } = s
@@ -6101,6 +6168,16 @@ class ElcSettingTab extends PluginSettingTab {
             }),
         )
     }
+
+      new Setting(containerEl)
+        .setName('复习时自动读单词')
+        .setDesc('进入每道选择题时自动读一遍单词（用上面的英文音色）；拼写题不自动读，避免把答案报出来')
+        .addToggle((t) =>
+          t.setValue(!!this.plugin.settings.entrySpeak).onChange(async (v) => {
+            this.plugin.settings.entrySpeak = v
+            await this.plugin.saveSettings()
+          }),
+        )
 
     containerEl.createEl('h3', { text: 'AI 生成（导入时用）' })
     containerEl.createEl('p', {
