@@ -2,6 +2,32 @@ import { ItemView, MarkdownRenderer, Modal, Notice, Platform, Plugin, PluginSett
 import { parseMarkdown, parseFavorites, favoritesToMarkdown, toMarkdown, slugify, setNotesBlock, setParagraphTranslation } from './parser.js'
 import { PROMPT_CATALOG, buildPrompt, scriptIssue } from './prompts.js'
 import {
+  LEVELS,
+  SCENES,
+  TOPICS,
+  buildCoach,
+  buildDrill,
+  buildDrillCheck,
+  buildPersonalAnswer,
+  buildSummary,
+  buildTopicMaterial,
+  buildTurn,
+  cleanSpeech,
+  isEcho,
+  parseCoach,
+  parseDrill,
+  parseDrillCheck,
+  parseMaterial,
+  parsePersonal,
+  parseSummary,
+  parseTopicNote,
+  parseTurn,
+  sceneOf,
+  summaryMarkdown,
+  topicOf,
+  userTurnCount,
+} from './dialog.js'
+import {
   buildEntryQuestions,
   entryContext,
   entryWordRe,
@@ -59,10 +85,78 @@ const DEFAULT_SETTINGS = {
   entrySpeak: false,
   vocabCollapsed: true,
   cardsCollapsed: true,
+  dialogScene: 'ielts-p1',
+  dialogLevel: '6.5',
+  dialogAutoSpeak: true,
+  proxyOn: false,
+  proxyScheme: 'http',
+  proxyUrl: 'http://127.0.0.1:7890',
+}
+
+// 各服务商默认地址与默认模型
+const PROVIDER_BASE = {
+  zhipu: 'https://open.bigmodel.cn/api/paas/v4',
+  deepseek: 'https://api.deepseek.com/v1',
+  agnes: 'https://apihub.agnes-ai.com/v1',
+  openrouter: 'https://openrouter.ai/api/v1',
+}
+const PROVIDER_MODEL = {
+  zhipu: 'glm-4-flash',
+  deepseek: 'deepseek-flash',
+  agnes: 'agnes-3.0-flash',
+  openrouter: 'openrouter/free',
 }
 
 // 复习间隔（天），对应 level 0..5，level 6 = 归档
 const REVIEW_INTERVALS = [1, 3, 7, 15, 30, 60]
+
+// 百句模块：封闭书架，只扫自己的目录，不参与阅读/听力列表与首页统计
+const BOOK = { dir: 'ielts100', label: '雅思百句' }
+
+// 从 Markdown 里取出/去掉某个 elc 块（百句的 elc:wordset 只给模块自己用）
+const elcBlockRe = (name) => new RegExp(`<!-- elc:${name} -->\\n([\\s\\S]*?)\\n<!-- /elc:${name} -->\\n?`)
+const stripElcBlock = (text, name) => String(text).replace(elcBlockRe(name), '')
+
+function tableRows(src) {
+  const lines = String(src || '').split('\n').map((l) => l.trim()).filter((l) => l.startsWith('|'))
+  if (lines.length < 3) return []
+  const cells = (line) => line.replace(/^\|/, '').replace(/\|$/, '').split('|').map((s) => s.trim())
+  const head = cells(lines[0])
+  return lines.slice(2).map((line) => {
+    const cols = cells(line)
+    return Object.fromEntries(head.map((h, i) => [h, cols[i] ?? '']))
+  })
+}
+
+// elc:wordset → [{ label, words: [vocab 形状] }]，按组顺序保留
+function parseWordset(text) {
+  const m = elcBlockRe('wordset').exec(String(text))
+  if (!m) return []
+  const groups = []
+  const by = new Map()
+  for (const r of tableRows(m[1])) {
+    if (!r.word) continue
+    const label = r.group || '主题词群'
+    let g = by.get(label)
+    if (!g) {
+      g = { label, words: [] }
+      by.set(label, g)
+      groups.push(g)
+    }
+    g.words.push({
+      key: String(r.word).toLowerCase(),
+      word: r.word,
+      phonetic: r.phonetic || '',
+      pos: r.pos || '',
+      meaning: r.meaning || '',
+      core: r.core || '',
+      note: r.note || '',
+      alias: r.alias || '',
+      category: r.category === 'collocation' ? 'collocation' : 'word',
+    })
+  }
+  return groups
+}
 const DAY = 86400000
 const PASS_LINE = 0.8
 const startOfDay = (ts = Date.now()) => {
@@ -71,6 +165,20 @@ const startOfDay = (ts = Date.now()) => {
   return d.getTime()
 }
 const dayDiff = (later, earlier) => Math.round((startOfDay(later) - startOfDay(earlier)) / DAY)
+
+// 最近阅读用的相对时间
+function relTime(ms) {
+  const t = Number(ms) || 0
+  if (!t) return ''
+  const mins = Math.round((Date.now() - t) / 60000)
+  if (mins < 1) return '刚刚'
+  if (mins < 60) return `${mins} 分钟前`
+  const hrs = Math.round(mins / 60)
+  if (hrs < 24) return `${hrs} 小时前`
+  const days = Math.round(hrs / 24)
+  if (days < 30) return `${days} 天前`
+  return new Date(t).toLocaleDateString()
+}
 const shuffle = (arr) => {
   const a = arr.slice()
   for (let i = a.length - 1; i > 0; i--) {
@@ -1522,6 +1630,7 @@ export default class ElcPlugin extends Plugin {
       if (fs.existsSync(dir)) fs.writeFileSync(`${dir}/loaded.txt`, `${new Date().toISOString()} ${this.manifest.version}`)
     } catch (e) {}
     await this.loadSettings()
+    await this.applyProxy(false)
 
     this.audio = null
     this.audioSrc = null
@@ -1606,6 +1715,92 @@ export default class ElcPlugin extends Plugin {
 
   reviewLogPath() {
     return `${this.base('_elc')}/review-log.jsonl`
+  }
+
+  /* ---------------- 百句模块（封闭书架） ---------------- */
+
+  bookRoot() {
+    return this.base(BOOK.dir)
+  }
+
+  // 只扫自己的目录：既不进阅读/听力列表，也不进首页统计与最近阅读
+  async loadBook(force = false) {
+    if (!force && this.book && Date.now() - this.book.loadedAt < 5000) return this.book
+    const root = `${this.bookRoot()}/`
+    const files = this.app.vault.getMarkdownFiles().filter((f) => f.path.startsWith(root))
+    const items = []
+    for (const f of files) {
+      const raw = await this.app.vault.cachedRead(f)
+      const groups = parseWordset(raw)
+      let d
+      try {
+        d = parseMarkdown(stripElcBlock(raw, 'wordset'))
+      } catch (e) {
+        console.warn('[elc] 百句解析失败', f.path, e)
+        continue
+      }
+      if (!(d.paragraphs || []).length) continue
+      items.push({ ...d, path: f.path, mtime: f.stat.mtime, wordGroups: groups })
+    }
+    const noOf = (it) => Number(String(it.seq || '').replace(/\D+/g, '')) || 0
+    this.book = { items: items.sort((a, b) => noOf(a) - noOf(b)), loadedAt: Date.now() }
+    return this.book
+  }
+
+  bookProgressPath() {
+    return `${this.base('_elc')}/${BOOK.dir}.json`
+  }
+
+  async loadBookProgress() {
+    const j = await this.readJsonFile(this.bookProgressPath())
+    const items = j && j.items && typeof j.items === 'object' ? j.items : {}
+    return { version: 1, items }
+  }
+
+  async saveBookProgress(data) {
+    await this.ensureDir(this.base('_elc'))
+    await this.app.vault.adapter.write(this.bookProgressPath(), JSON.stringify(data, null, 1))
+    return data
+  }
+
+  // 学完一句：模块进度 + 复用的词条池（本篇 vocab 只有核心词，所以进池的也只有核心词）
+  async setBookLearned(item, on = true) {
+    const key = String(item.seq || item.path)
+    const data = await this.loadBookProgress()
+    if (on) data.items[key] = { at: new Date().toISOString(), ...(data.items[key] || {}) }
+    else delete data.items[key]
+    await this.saveBookProgress(data)
+    await this.setLearned(item, on)
+    return data
+  }
+
+  /* ---------------- 最近阅读（只记点开过的） ---------------- */
+
+  recentPath() {
+    return `${this.base('_elc')}/recent.json`
+  }
+
+  async loadRecent() {
+    const j = await this.readJsonFile(this.recentPath())
+    const arr = Array.isArray(j?.items) ? j.items : []
+    return arr.filter((r) => r && r.path).sort((a, b) => Number(b.at || 0) - Number(a.at || 0))
+  }
+
+  // 导入/新建/批量生成都不写这里，只有真正点开详情页才算一次阅读
+  async touchRecent(item) {
+    if (!item || !item.path) return
+    try {
+      await this.ensureDir(this.base('_elc'))
+      const j = (await this.readJsonFile(this.recentPath())) || { version: 1, items: [] }
+      const list = (Array.isArray(j.items) ? j.items : []).filter((r) => r && r.path !== item.path)
+      list.unshift({ path: item.path, title: item.title || '', at: Date.now() })
+      await this.app.vault.adapter.write(
+        this.recentPath(),
+        JSON.stringify({ version: 1, items: list.slice(0, 40) }, null, 1),
+      )
+    } catch (e) {
+      console.warn('[elc] 最近阅读写入失败', e)
+    }
   }
 
   // 写前统一从磁盘读一遍：多端同步能不能兜住覆盖，全靠这里「先读后写」
@@ -2356,12 +2551,13 @@ export default class ElcPlugin extends Plugin {
     }
   }
 
-  async reviewQueue() {
+  async reviewQueue(only = null) {
     const lib = await this.loadLibrary()
     const data = await this.loadProgress()
     const entryData = await this.loadEntryProgress()
     const out = { due: [], later: [], archived: [], fresh: [], dueEntries: 0 }
-    for (const it of [...lib.reading, ...lib.listening]) {
+    const list = only || [...lib.reading, ...lib.listening]
+    for (const it of list) {
       const rec = data.items[this.progressKey(it)]
       let state = this.reviewState(rec)
       // 已学的篇先补词条池：老的 progress.json 升级成词条级时靠这一步迁移
@@ -2391,6 +2587,12 @@ export default class ElcPlugin extends Plugin {
     out.due.sort(byDue)
     out.later.sort(byDue)
     return out
+  }
+
+  // 百句自己的复习队列：只算模块内的句子，不混进共享复习页
+  async bookQueue() {
+    const book = await this.loadBook()
+    return this.reviewQueue(book.items)
   }
 
   /* ---------------- 出题 ---------------- */
@@ -2448,6 +2650,7 @@ export default class ElcPlugin extends Plugin {
     const next = setNotesBlock(md, body)
     if (next !== md) await this.app.vault.adapter.write(item.path, next)
     this.library.loadedAt = 0
+    if (this.book) this.book.loadedAt = 0
   }
 
   async aiQuiz(item, n = 8) {
@@ -3018,6 +3221,237 @@ export default class ElcPlugin extends Plugin {
     return this.app.vault.adapter.getResourcePath(rel)
   }
 
+  // 单句听写：录音文件 → whisper → 文本（对话练习用）
+  async transcribeAudio(relAudio, onLog = () => {}) {
+    const basePath = this.app.vault.adapter.getBasePath ? this.app.vault.adapter.getBasePath() : ''
+    if (!basePath) throw new Error('当前 vault 不在本地文件系统上，无法语音识别')
+    const scriptRel = `${this.manifest.dir}/asr-transcribe.py`
+    if (!(await this.app.vault.adapter.exists(scriptRel))) {
+      throw new Error('缺少 asr-transcribe.py：重新构建插件（node obsidian-plugin/build.mjs）')
+    }
+    const rel = String(relAudio || '')
+    if (!rel) throw new Error('没有录音文件')
+    const outRel = `${rel.replace(/\.[A-Za-z0-9]+$/, '')}-asr.json`
+    const cmd = String(this.settings.asrCmd || '').trim()
+    const parts = (cmd.match(/(?:[^\s"]+|"[^"]*")+/g) || []).map((x) => x.replace(/"/g, ''))
+    if (!parts.length) throw new Error('设置里没填 ASR 命令')
+    const model = this.settings.asrModel || 'base.en'
+    const args = [
+      ...parts.slice(1),
+      `${basePath}/${scriptRel}`,
+      '--audio', `${basePath}/${rel}`,
+      '--out', `${basePath}/${outRel}`,
+      '--model', model,
+      '--language', 'en',
+    ]
+    const { spawn } = require('child_process')
+    const env = { ...process.env }
+    env.PATH = `/opt/homebrew/bin:/usr/local/bin:${env.PATH || ''}`
+    await new Promise((resolve, reject) => {
+      const child = spawn(parts[0], args, { cwd: basePath, env })
+      let err = ''
+      const eat = (buf, mark) => {
+        const t = String(buf)
+        err = (err + t).slice(-1500)
+        for (const line of t.split(/\r?\n/)) if (line.trim()) onLog(mark ? `${mark}${line.trim()}` : line.trim())
+      }
+      child.stdout.on('data', (b) => eat(b, ''))
+      child.stderr.on('data', (b) => eat(b, '! '))
+      child.on('error', (e) => reject(new Error(`ASR 启动失败：${e.message}`)))
+      child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(err.trim() || `ASR 退出码 ${code}`))))
+    })
+    let out = {}
+    try {
+      out = JSON.parse(await this.app.vault.adapter.read(outRel))
+    } catch (e) {
+      throw new Error(`没有识别结果：${e.message}`)
+    }
+    try {
+      await this.app.vault.adapter.remove(outRel)
+    } catch (e) {}
+    return String(out.text || '').trim()
+  }
+
+  async saveDialogLog(md, day) {
+    const dir = `${this.base('_elc')}/dialog`
+    await this.ensureDir(dir)
+    let target = `${dir}/${day}.md`
+    let i = 2
+    while (await this.app.vault.adapter.exists(target)) target = `${dir}/${day}-${i++}.md`
+    await this.app.vault.adapter.write(target, md)
+    return target
+  }
+
+  topicPath(id) {
+    return `${this.base('_elc')}/dialog/topics/${id}.json`
+  }
+
+  async loadTopicData(id) {
+    const path = this.topicPath(id)
+    if (!(await this.app.vault.adapter.exists(path))) return null
+    try {
+      return JSON.parse(await this.app.vault.adapter.read(path))
+    } catch (e) {
+      return null
+    }
+  }
+
+  async saveTopicData(id, obj) {
+    const dir = `${this.base('_elc')}/dialog/topics`
+    await this.ensureDir(dir)
+    await this.app.vault.adapter.write(
+      `${dir}/${id}.json`,
+      JSON.stringify({ ...obj, savedAt: Date.now() }, null, 1),
+    )
+  }
+
+  // 把个人版答案写回话题笔记（替换已有「我的版本」行）
+  async savePackAnswer(file, qText, answer) {
+    const md = await this.app.vault.adapter.read(file)
+    const lines = md.split('\n')
+    const norm = (s) =>
+      s
+        .replace(/^##\s*/, '')
+        .replace(/^Q\s*\d+\s*[.、:：]\s*/i, '')
+        .trim()
+    const target = String(qText || '').trim()
+    let start = -1
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].startsWith('## ') && norm(lines[i]) === target) {
+        start = i
+        break
+      }
+    }
+    if (start < 0) return false
+    let end = lines.length
+    for (let i = start + 1; i < lines.length; i++) {
+      if (lines[i].startsWith('## ')) {
+        end = i
+        break
+      }
+    }
+    const kept = lines.slice(start + 1, end).filter((l) => !/^\*\*我的版本[^*]*\*\*/.test(l.trim()))
+    while (kept.length && !kept[kept.length - 1].trim()) kept.pop()
+    const now = new Date()
+    const stamp = `${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+    kept.push('', `**我的版本（${stamp}）**：${String(answer).trim()}`, '')
+    const out = [...lines.slice(0, start + 1), ...kept, ...lines.slice(end)]
+    await this.app.vault.adapter.write(file, out.join('\n'))
+    this.topicPacks = null
+    return true
+  }
+
+  // 造句练习：单独存一份，避免和话题资料互相覆盖
+  drillPath(id) {
+    return `${this.base('_elc')}/dialog/drill/${id}.json`
+  }
+
+  async loadDrill(id) {
+    const path = this.drillPath(id)
+    if (!(await this.app.vault.adapter.exists(path))) return null
+    try {
+      const d = JSON.parse(await this.app.vault.adapter.read(path))
+      return d && Array.isArray(d.items) && d.items.length ? d : null
+    } catch (e) {
+      return null
+    }
+  }
+
+  async saveDrill(id, obj) {
+    const dir = `${this.base('_elc')}/dialog/drill`
+    await this.ensureDir(dir)
+    await this.app.vault.adapter.write(
+      `${dir}/${id}.json`,
+      JSON.stringify({ ...obj, savedAt: Date.now() }, null, 1),
+    )
+  }
+
+  // 读取话题 md 里某个 ## 小节的正文
+  async readTopicSection(file, heading) {
+    try {
+      const md = await this.app.vault.adapter.read(file)
+      const h = `## ${heading}`
+      const idx = md.indexOf(h)
+      if (idx < 0) return ''
+      const start = md.indexOf('\n', idx + h.length)
+      if (start < 0) return ''
+      const after = md.indexOf('\n## ', start)
+      return md.slice(start, after < 0 ? md.length : after).trim()
+    } catch (e) {
+      return ''
+    }
+  }
+
+  // 用整段正文替换某个 ## 小节；没有就新建，其他内容不动
+  async writeTopicSection(file, heading, body) {
+    let md = ''
+    try {
+      md = await this.app.vault.adapter.read(file)
+    } catch (e) {
+      return false
+    }
+    const h = `## ${heading}`
+    const text = String(body || '').replace(/\s+$/, '')
+    const block = text ? `${h}\n\n${text}\n` : `${h}\n`
+    const idx = md.indexOf(h)
+    if (idx < 0) {
+      md = `${md.replace(/\s*$/, '')}\n\n${block}`
+    } else {
+      const after = md.indexOf('\n## ', idx + h.length)
+      md =
+        after < 0
+          ? `${md.slice(0, idx)}${block}`
+          : `${md.slice(0, idx)}${block}\n${md.slice(after + 1)}`
+    }
+    await this.app.vault.adapter.write(file, md)
+    return true
+  }
+
+  // 把一条笔记追加到话题 md 的「造句笔记」小节
+  async appendTopicNote(file, line) {
+    let md = ''
+    try {
+      md = await this.app.vault.adapter.read(file)
+    } catch (e) {
+      return false
+    }
+    const heading = '## 造句笔记'
+    const idx = md.indexOf(heading)
+    if (idx < 0) {
+      md = `${md.replace(/\s*$/, '')}\n\n${heading}\n\n- ${line}\n`
+    } else {
+      const after = md.indexOf('\n## ', idx + heading.length)
+      const cut = after < 0 ? md.length : after
+      const head = md.slice(0, cut).replace(/\s*$/, '')
+      const tail = md.slice(cut)
+      md = `${head}\n- ${line}\n${tail}`
+    }
+    await this.app.vault.adapter.write(file, md)
+    return true
+  }
+
+  // 背诵材料：扫描 topics 目录下的 .md，按 frontmatter 的 topic: 归属
+  async loadTopicPacks() {
+    if (this.topicPacks) return this.topicPacks
+    const dir = `${this.base('_elc')}/dialog/topics`
+    const map = {}
+    try {
+      const listing = await this.app.vault.adapter.list(dir)
+      for (const f of listing.files || []) {
+        if (!/\.md$/i.test(f)) continue
+        try {
+          const md = await this.app.vault.adapter.read(f)
+          const m = md.match(/^topic:\s*([\w-]+)/m)
+          if (!m) continue
+          const items = parseTopicNote(md)
+          if (items.length) map[m[1]] = { file: f, items }
+        } catch (e) {}
+      }
+    } catch (e) {}
+    this.topicPacks = map
+    return map
+  }
+
   async loadVocabScripts() {
     const path = `${this.base('_elc')}/vocab-scripts.json`
     if (this.vocabScripts && this.vocabScriptsPath === path) return this.vocabScripts
@@ -3128,9 +3562,39 @@ export default class ElcPlugin extends Plugin {
   }
 
   providerBase(provider) {
-    if (provider === 'openrouter') return 'https://openrouter.ai/api/v1'
-    if (provider === 'zhipu') return 'https://open.bigmodel.cn/api/paas/v4'
-    return ''
+    return PROVIDER_BASE[provider] || ''
+  }
+
+  providerModel(provider) {
+    return PROVIDER_MODEL[provider] || ''
+  }
+
+  // 全局代理：Electron session 生效，requestUrl 会跟着走
+  async applyProxy(notify = false) {
+    const s = this.settings || {}
+    try {
+      const { session } = require('electron')
+      if (!session?.defaultSession) throw new Error('当前不是桌面端，代理设置不可用')
+      if (s.proxyOn && s.proxyUrl) {
+        let url = String(s.proxyUrl).trim()
+        if (!/^[a-z0-9]+:\/\//i.test(url)) url = `${s.proxyScheme || 'http'}://${url}`
+        await session.defaultSession.setProxy({
+          proxyRules: url,
+          // 国内接口和本地地址不走代理
+          proxyBypassRules: '<local>, 127.0.0.1, localhost, api.deepseek.com, open.bigmodel.cn, dict.youdao.com',
+        })
+        if (notify) new Notice(`已启用代理 ${url}`)
+      } else {
+        await session.defaultSession.setProxy({ mode: 'system' })
+        if (notify) new Notice('已关闭代理（跟随系统）')
+      }
+      if (session.defaultSession.closeAllConnections) session.defaultSession.closeAllConnections()
+      return true
+    } catch (e) {
+      if (notify) new Notice(`代理设置失败：${e.message || e}`)
+      console.error('[elc] proxy', e)
+      return false
+    }
   }
 
   detectProvider() {
@@ -3139,6 +3603,8 @@ export default class ElcPlugin extends Plugin {
     const base = (s.aiBase || '').toLowerCase()
     if (base.includes('openrouter')) return 'openrouter'
     if (base.includes('bigmodel')) return 'zhipu'
+    if (base.includes('deepseek')) return 'deepseek'
+    if (base.includes('agnes-ai')) return 'agnes'
     return base ? 'custom' : 'zhipu'
   }
 
@@ -3232,13 +3698,22 @@ export default class ElcPlugin extends Plugin {
     const key = (cfg && cfg.key) || s.aiKey
     const model = (cfg && cfg.model) || s.aiModel
     if (!key || !model) throw new Error('先在设置里填 API Key 与模型名')
-    const res = await requestUrl({
-      url: `${base}/chat/completions`,
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-      body: JSON.stringify({ model, temperature, messages }),
-      throw: false,
-    })
+    let res
+    try {
+      res = await requestUrl({
+        url: `${base}/chat/completions`,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+        body: JSON.stringify({ model, temperature, messages }),
+        throw: false,
+      })
+    } catch (e) {
+      const msg = String((e && e.message) || e)
+      const net = /timeout|timed out|net::|ERR_|ECONN|ENOTFOUND|fetch failed|Failed to/i.test(msg)
+      const host = base.replace(/^https?:\/\//, '').split('/')[0]
+      if (net && !this.settings.proxyOn) throw new Error(`连不上 ${host}（${msg}）。如果是境外接口，去设置里打开代理`)
+      throw new Error(net ? `连不上 ${host}：${msg}（检查代理是否在运行）` : msg)
+    }
     if (res.status >= 400) {
       const msg = res.json?.error?.message || res.text || `HTTP ${res.status}`
       throw new Error(msg)
@@ -3681,6 +4156,8 @@ class ElcView extends ItemView {
     this.vocabQueue = null
     this._audioHandlers = []
     this.session = null
+    this.dialog = null
+    this.bookPicked = {}
   }
 
   getViewType() {
@@ -3961,6 +4438,20 @@ class ElcView extends ItemView {
     }).open()
   }
 
+  // 百句单句页的右下角：AI 问答 + 笔记，与阅读页同一套 `.elc-float` 小窗
+  renderBookFloats(it) {
+    document.querySelectorAll('.elc-float-stack').forEach((el) => el.remove())
+    const stack = document.body.createEl('div', { cls: 'elc-float-stack' })
+    this.renderQaFloat(stack, it)
+    this.renderNotesFloat(stack, it)
+    const panels = [...stack.querySelectorAll('.elc-float')]
+    const opened = panels.find((p) => !p.hasClass('is-collapsed'))
+    if (opened) {
+      for (const p of panels) if (p !== opened) p.addClass('is-collapsed')
+      this.collapseOtherFloats(opened)
+    }
+  }
+
   // 复习页的浮动面板：跟文章页同一套 `.elc-float` 小窗，只是只有 AI 问答
   renderReviewFloats(it) {
     document.querySelectorAll('.elc-float-stack').forEach((el) => el.remove())
@@ -4082,7 +4573,24 @@ class ElcView extends ItemView {
   }
 
   async render() {
+    // 面板被拆掉前先把没落盘的笔记写完，否则「打一半就点下一句」会丢字
+    const flushNotes = this._notesFlush
+    this._notesFlush = null
+    if (typeof flushNotes === 'function') {
+      try {
+        await flushNotes()
+      } catch (e) {
+        console.warn('[elc] 笔记保存失败', e)
+      }
+    }
     document.querySelectorAll('.elc-float-stack').forEach((el) => el.remove())
+    if (this.dialog?.rec) {
+      const rec = this.dialog.rec
+      this.dialog.rec = null
+      try {
+        rec.stop()
+      } catch (e) {}
+    }
     const root = this.root
     if (!root) return
     const keepTop = this._scrollKeep
@@ -4111,6 +4619,7 @@ class ElcView extends ItemView {
     refresh.title = '重新读取 Markdown'
     refresh.onclick = async () => {
       await this.plugin.loadLibrary(true)
+      await this.plugin.loadBook(true)
       this.render()
     }
 
@@ -4128,6 +4637,18 @@ class ElcView extends ItemView {
       return
     }
 
+    if (this.mode === 'book') {
+      await this.renderBook(body)
+      restore()
+      return
+    }
+
+    if (this.mode === 'bookpage') {
+      await this.renderBookPage(body)
+      restore()
+      return
+    }
+
     const tabs = body.createEl('div', { cls: 'elc-tabs' })
     for (const [id, label] of [
       ['home', '首页'],
@@ -4135,6 +4656,7 @@ class ElcView extends ItemView {
       ['listening', '听力'],
       ['cards', '卡片'],
       ['review', '复习'],
+      ['dialog', '对话'],
     ]) {
       const t = tabs.createEl('button', { cls: 'elc-tab', text: label })
       if (this.mode === id) t.addClass('is-on')
@@ -4143,6 +4665,7 @@ class ElcView extends ItemView {
     if (this.mode === 'home') await this.renderHome(body)
     else if (this.mode === 'review') await this.renderReview(body)
     else if (this.mode === 'cards') await this.renderCards(body)
+    else if (this.mode === 'dialog') await this.renderDialog(body)
     else await this.renderList(body, this.mode)
     restore()
   }
@@ -4152,6 +4675,10 @@ class ElcView extends ItemView {
     this.current = null
     if (mode !== 'session') this.session = null
     if (this.plugin.audio) this.plugin.audio.pause()
+    if (this.dialogAudio) {
+      this.dialogAudio.pause()
+      this.dialogAudio = null
+    }
     this.stopVocab()
     this.render()
   }
@@ -4160,7 +4687,1214 @@ class ElcView extends ItemView {
     this.kind = kind
     this.current = item
     this.mode = kind === 'listening' ? 'listen' : 'article'
+    this.plugin.touchRecent(item)
     this.render()
+  }
+
+  // 百句是独立模块，走自己的页面，不写「最近阅读」
+  openBook(item) {
+    if (!item) return this.go('book')
+    this.kind = 'book'
+    this.current = item
+    this.mode = 'bookpage'
+    this.bookPicked = {}
+    this.stopVocab()
+    this.render()
+  }
+
+  dialogState() {
+    if (!this.dialog) {
+      const s = this.plugin.settings
+      this.dialog = {
+        topic: '',
+        level: s.dialogLevel || '6.5',
+        tab: 'bg',
+        turns: [],
+        summary: null,
+        ended: false,
+        busy: false,
+        text: '',
+        rec: null,
+        coach: [],
+        coachBusy: false,
+        coachText: '',
+        materials: null,
+        matLoaded: false,
+        matBusy: false,
+        pack: [],
+        packFile: '',
+        packLoaded: false,
+        packMasked: false,
+        packEdit: -1,
+        packDraft: '',
+        packBusy: -1,
+        drill: null,
+        drillLoaded: false,
+        drillBusy: false,
+        drillChecking: -1,
+        drillFocus: -1,
+        noteCollapsed: true,
+        noteText: null,
+      }
+    }
+    return this.dialog
+  }
+
+  async speakDialog(text) {
+    const say = cleanSpeech(text)
+    if (!say) return
+    try {
+      if (this.dialogAudio) {
+        this.dialogAudio.pause()
+        this.dialogAudio = null
+      }
+      const url = await this.plugin.ttsUrl(say, this.plugin.settings.ttsVoiceEn || 'en-GB-SoniaNeural')
+      const a = new Audio(url)
+      this.dialogAudio = a
+      a.onended = () => {
+        if (this.dialogAudio === a) this.dialogAudio = null
+      }
+      await a.play()
+    } catch (e) {
+      new Notice(`语音播放失败：${e.message || e}`)
+    }
+  }
+
+  async speakZh(text) {
+    const say = String(text || '').trim()
+    if (!say) return
+    try {
+      if (this.dialogAudio) {
+        this.dialogAudio.pause()
+        this.dialogAudio = null
+      }
+      const url = await this.plugin.ttsUrl(say, this.plugin.settings.ttsVoiceZh || 'zh-CN-XiaoxiaoNeural')
+      const a = new Audio(url)
+      this.dialogAudio = a
+      await a.play()
+    } catch (e) {
+      new Notice(`语音播放失败：${e.message || e}`)
+    }
+  }
+
+  async renderDialog(body) {
+    const st = this.dialogState()
+    if (this.dialogAudio) {
+      this.dialogAudio.pause()
+      this.dialogAudio = null
+    }
+    if (!st.topic) return this.renderTopicList(body)
+    return this.renderTopicWorkspace(body)
+  }
+
+  // ---------- 话题列表 ----------
+  async renderTopicList(body) {
+    const st = this.dialogState()
+    const wrap = body.createEl('div', { cls: 'elc-topics' })
+    const lead = wrap.createEl('div', { cls: 'elc-topics-lead' })
+    lead.createEl('b', { text: '选一个话题' })
+    lead.createEl('span', { text: '先进去备背景（可以只用中文），准备好了再开口' })
+    const grid = wrap.createEl('div', { cls: 'elc-topic-grid' })
+    for (const t of TOPICS) {
+      const card = grid.createEl('button', { cls: 'elc-topic-card' })
+      const top = card.createEl('div', { cls: 'elc-topic-top' })
+      top.createEl('b', { text: t.zh })
+      const badge = top.createEl('i', { cls: 'elc-topic-badge', text: '…' })
+      card.createEl('span', { cls: 'elc-topic-en', text: t.en })
+      card.createEl('span', { cls: 'elc-topic-brief', text: t.brief })
+      this.plugin
+        .loadTopicData(t.id)
+        .then((d) => {
+          const ok = !!(d && d.data)
+          badge.setText(ok ? '有资料' : '未准备')
+          badge.toggleClass('is-ok', ok)
+        })
+        .catch(() => badge.setText('未准备'))
+      card.onclick = () => {
+        st.topic = t.id
+        st.tab = 'bg'
+        st.turns = []
+        st.summary = null
+        st.ended = false
+        st.text = ''
+        st.materials = null
+        st.matLoaded = false
+        st.coach = []
+        st.coachText = ''
+        st.pack = []
+        st.packFile = ''
+        st.packLoaded = false
+        st.packMasked = false
+        st.packEdit = -1
+        st.packDraft = ''
+        st.packBusy = -1
+        st.drill = null
+        st.drillLoaded = false
+        st.drillChecking = -1
+        st.noteCollapsed = true
+        st.noteText = null
+        this.render()
+      }
+    }
+    const free = grid.createEl('button', { cls: 'elc-topic-card is-free' })
+    free.createEl('b', { text: '自由对话' })
+    free.createEl('span', { cls: 'elc-topic-en', text: 'Free talk' })
+    free.createEl('span', { cls: 'elc-topic-brief', text: '不限定话题，直接开聊' })
+    free.onclick = () => {
+      st.topic = 'free'
+      st.tab = 'talk'
+      st.turns = []
+      st.summary = null
+      st.ended = false
+      st.text = ''
+      st.materials = null
+      st.matLoaded = true
+      st.pack = []
+      st.packFile = ''
+      st.packLoaded = true
+      st.packEdit = -1
+      st.packDraft = ''
+      this.render()
+    }
+    wrap.createEl('div', {
+      cls: 'elc-topics-tip',
+      text: '资料和中文问答存在 vault 的 _elc/dialog/topics/ 下，下次进来自动接着用',
+    })
+  }
+
+  // ---------- 话题工作区 ----------
+  async renderTopicWorkspace(body) {
+    const st = this.dialogState()
+    const tp = topicOf(st.topic)
+    const free = !tp
+    if (!free && !st.matLoaded) {
+      st.matLoaded = true
+      try {
+        const d = await this.plugin.loadTopicData(st.topic)
+        if (d) {
+          st.materials = { data: d.data || null, level: d.level || '' }
+          if (Array.isArray(d.coach) && d.coach.length && !st.coach.length) st.coach = d.coach
+        }
+      } catch (e) {}
+    }
+    if (!free && !st.packLoaded) {
+      st.packLoaded = true
+      try {
+        const packs = await this.plugin.loadTopicPacks()
+        const p = packs[st.topic]
+        st.pack = p ? p.items : []
+        st.packFile = p ? p.file : ''
+      } catch (e) {}
+    }
+    const head = body.createEl('div', { cls: 'elc-topic-head' })
+    const back = head.createEl('button', { cls: 'elc-btn elc-topic-back', text: '← 话题' })
+    back.onclick = () => {
+      st.topic = ''
+      this.render()
+    }
+    const name = head.createEl('div', { cls: 'elc-topic-name' })
+    name.createEl('b', { text: tp ? tp.zh : '自由对话' })
+    name.createEl('span', { text: tp ? tp.en : 'Free talk' })
+    const ctrl = head.createEl('div', { cls: 'elc-topic-ctrl' })
+    const levelSel = ctrl.createEl('select', { cls: 'elc-dialog-select' })
+    for (const lv of LEVELS) {
+      const o = levelSel.createEl('option', { text: `目标 ${lv}` })
+      o.value = lv
+      if (lv === st.level) o.selected = true
+    }
+    levelSel.onchange = async () => {
+      st.level = levelSel.value
+      this.plugin.settings.dialogLevel = st.level
+      await this.plugin.saveSettings()
+    }
+    const say = this.plugin.settings.dialogAutoSpeak !== false
+    const soundBtn = ctrl.createEl('button', {
+      cls: `elc-btn${say ? ' is-on' : ''}`,
+      text: say ? '自动播报' : '静音',
+    })
+    soundBtn.onclick = async () => {
+      const s = this.plugin.settings
+      s.dialogAutoSpeak = s.dialogAutoSpeak === false
+      await this.plugin.saveSettings()
+      if (!s.dialogAutoSpeak && this.dialogAudio) this.dialogAudio.pause()
+      this.keepScroll()
+      this.render()
+    }
+
+    if (!free) {
+      const stages = body.createEl('div', { cls: 'elc-dialog-stages' })
+      for (const [id, label] of [
+        ['bg', '① 背景准备'],
+        ['talk', '② 英文对话'],
+        ['drill', '③ 造句练习'],
+      ]) {
+        const b = stages.createEl('button', { cls: `elc-stage${st.tab === id ? ' is-on' : ''}`, text: label })
+        b.onclick = () => {
+          if (st.tab === id) return
+          st.tab = id
+          this.render()
+        }
+      }
+    } else {
+      st.tab = 'talk'
+    }
+
+    if (st.tab === 'bg') return this.renderBackground(body, st, tp)
+    if (st.tab === 'drill') return this.renderDrill(body, st, tp)
+    return this.renderTalk(body, st, tp)
+  }
+
+  // ---------- ① 背景准备 ----------
+  async renderBackground(body, st, tp) {
+    const wrap = body.createEl('div', { cls: 'elc-bg' })
+    this.renderPack(wrap, st)
+    const bar = wrap.createEl('div', { cls: 'elc-bg-bar' })
+    const gen = bar.createEl('button', {
+      cls: 'elc-btn is-on',
+      text: st.materials?.data ? '重新生成资料' : 'AI 生成学习资料',
+    })
+    gen.disabled = st.matBusy
+    bar.createEl('span', {
+      cls: 'elc-dialog-status',
+      text: st.matBusy ? '生成中…' : st.materials?.data ? '已存在本地，可直接看' : '一次生成：常问题 / 搭配 / 句式 / 追问',
+    })
+    gen.onclick = async () => {
+      if (st.matBusy) return
+      st.matBusy = true
+      this.keepScroll()
+      this.render()
+      try {
+        const prompt = buildTopicMaterial({ topicId: st.topic, level: st.level })
+        const raw = await this.plugin.aiChatRetry(
+          [{ role: 'system', content: prompt.system }, ...prompt.messages],
+          prompt.temperature,
+          { tries: 3, label: '话题资料' },
+        )
+        const data = parseMaterial(raw)
+        st.materials = { data, level: st.level }
+        await this.plugin.saveTopicData(st.topic, { data, level: st.level, coach: st.coach })
+        new Notice('资料已生成并保存')
+      } catch (e) {
+        new Notice(`生成失败：${e.message || e}`)
+      } finally {
+        st.matBusy = false
+        this.keepScroll()
+        this.render()
+      }
+    }
+
+    if (st.matBusy) {
+      wrap.createEl('div', { cls: 'elc-empty', text: '正在生成，十几秒，别关界面…' })
+    } else if (st.materials?.data) {
+      this.renderMaterial(wrap, st, st.materials.data)
+    } else {
+      wrap.createEl('div', { cls: 'elc-empty', text: '还没有资料：点上面生成，或者直接在下面用中文问' })
+    }
+
+    // 中文教练
+    const coach = wrap.createEl('div', { cls: 'elc-coach' })
+    const ct = coach.createEl('div', { cls: 'elc-coach-title' })
+    ct.createEl('b', { text: '先用中文问清楚' })
+    ct.createEl('span', { text: '回答里给到的表达，点一下就能收进上面的资料' })
+    const cthread = coach.createEl('div', { cls: 'elc-coach-thread' })
+    for (const m of st.coach) {
+      const row = cthread.createEl('div', { cls: `elc-coach-turn is-${m.role}` })
+      row.createEl('div', { cls: 'elc-coach-bubble', text: m.text })
+      if (Array.isArray(m.phrases) && m.phrases.length) {
+        const ph = row.createEl('div', { cls: 'elc-coach-phrases' })
+        for (const p of m.phrases) {
+          const chip = ph.createEl('button', { cls: 'elc-coach-phrase' })
+          chip.createEl('span', { text: p.en })
+          chip.createEl('i', { text: p.zh ? `＋ ${p.zh}` : '＋ 收进资料' })
+          chip.title = '收进本话题资料'
+          chip.onclick = async () => {
+            const base = st.materials?.data || { questions: [], collocations: [], patterns: [], followups: [] }
+            const data = { ...base, collocations: [{ en: p.en, zh: p.zh || '', ex: p.ex || '' }, ...(base.collocations || [])] }
+            st.materials = { data, level: st.level }
+            await this.plugin.saveTopicData(st.topic, { data, level: st.level, coach: st.coach })
+            new Notice('已收进资料')
+            this.keepScroll()
+            this.render()
+          }
+        }
+      }
+    }
+    if (!st.coach.length) {
+      cthread.createEl('div', {
+        cls: 'elc-empty',
+        text: '例：我是做数据分析的，这个话题能说哪 3 点？／ 这句话怎么说更自然？',
+      })
+    }
+    if (st.coachBusy) cthread.createEl('div', { cls: 'elc-coach-wait', text: '教练在想…' })
+
+    const inputRow = coach.createEl('div', { cls: 'elc-coach-inputrow' })
+    const ci = inputRow.createEl('textarea', { cls: 'elc-coach-input' })
+    ci.rows = 2
+    ci.placeholder = '用中文问，例如：这个话题我该准备哪 3 个点？'
+    ci.value = st.coachText || ''
+    ci.oninput = () => {
+      st.coachText = ci.value
+    }
+    const askBtn = inputRow.createEl('button', { cls: 'elc-btn is-on', text: '问' })
+    askBtn.disabled = st.coachBusy
+    const ask = async () => {
+      const q = ci.value.trim()
+      if (!q || st.coachBusy) return
+      st.coach.push({ role: 'user', text: q })
+      st.coachText = ''
+      st.coachBusy = true
+      this.keepScroll()
+      this.render()
+      try {
+        const prompt = buildCoach({ topicId: st.topic, level: st.level, history: st.coach.slice(0, -1), question: q })
+        const raw = await this.plugin.aiChatRetry(
+          [{ role: 'system', content: prompt.system }, ...prompt.messages],
+          prompt.temperature,
+          { tries: 3, label: '中文教练' },
+        )
+        const out = parseCoach(raw)
+        st.coach.push({ role: 'assistant', text: out.say, phrases: out.phrases })
+        await this.plugin.saveTopicData(st.topic, { data: st.materials?.data || null, level: st.level, coach: st.coach })
+      } catch (e) {
+        st.coach.push({ role: 'assistant', text: `出错了：${e.message || e}` })
+      } finally {
+        st.coachBusy = false
+        this.keepScroll()
+        this.render()
+      }
+    }
+    askBtn.onclick = ask
+    ci.onkeydown = (e) => {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault()
+        ask()
+      }
+    }
+
+    const go = wrap.createEl('button', { cls: 'elc-btn is-on elc-bg-go', text: '准备好了，开始英文对话 →' })
+    go.onclick = () => {
+      st.tab = 'talk'
+      st.turns = []
+      st.summary = null
+      st.ended = false
+      st.text = ''
+      this.render()
+    }
+  }
+
+  async renderDrill(body, st, tp) {
+    if (!st.drillLoaded) {
+      st.drillLoaded = true
+      try {
+        const d = await this.plugin.loadDrill(st.topic)
+        if (d) st.drill = d
+      } catch (e) {}
+    }
+    const items = (st.drill && st.drill.items) || []
+    const wrap = body.createEl('div', { cls: 'elc-drill' })
+    const bar = wrap.createEl('div', { cls: 'elc-drill-bar' })
+    const regen = bar.createEl('button', {
+      cls: 'elc-btn is-on',
+      text: items.length ? '出下一句' : '出第一句',
+    })
+    regen.disabled = st.drillBusy
+    bar.createEl('span', {
+      cls: 'elc-dialog-status',
+      text: st.drillBusy
+        ? '出题中…'
+        : items.length
+          ? `已出 ${items.length} 句 · 一句一句来，翻完再要下一句`
+          : '一次出一句中文，你翻成英文',
+    })
+    if (items.length) {
+      const clear = bar.createEl('button', { cls: 'elc-btn', text: '清空' })
+      clear.onclick = async () => {
+        st.drill = { level: st.level, items: [] }
+        await this.plugin.saveDrill(st.topic, st.drill)
+        this.keepScroll()
+        this.render()
+      }
+    }
+    if (st.packFile) {
+      const open = bar.createEl('button', { cls: 'elc-btn', text: '打开笔记' })
+      open.onclick = () => this.app.workspace.openLinkText(st.packFile.replace(/\.md$/i, ''), '', false)
+    }
+
+    regen.onclick = async () => {
+      if (st.drillBusy) return
+      st.drillBusy = true
+      this.keepScroll()
+      this.render()
+      try {
+        const cur = st.drill || { level: st.level, items: [] }
+        const prompt = buildDrill({
+          topicId: st.topic,
+          level: st.level,
+          avoid: cur.items.map((x) => x.zh),
+        })
+        const raw = await this.plugin.aiChatRetry(
+          [{ role: 'system', content: prompt.system }, ...prompt.messages],
+          prompt.temperature,
+          { tries: 3, label: '造句出题' },
+        )
+        const list = parseDrill(raw)
+        if (!list.length) throw new Error('模型没给出可用的句子')
+        const one = list[0]
+        if (cur.items.some((x) => x.zh === one.zh)) {
+          new Notice('这句和前面重复了，再点一次')
+          return
+        }
+        st.drill = {
+          level: st.level,
+          items: [...cur.items, { ...one, my: '', verdict: '', fix: '', note: '' }],
+        }
+        st.drillFocus = st.drill.items.length - 1
+        await this.plugin.saveDrill(st.topic, st.drill)
+      } catch (e) {
+        new Notice(`出题失败：${e.message || e}`)
+      } finally {
+        st.drillBusy = false
+        this.keepScroll()
+        this.render()
+      }
+    }
+
+    if (!items.length) {
+      wrap.createEl('div', {
+        cls: 'elc-empty',
+        text: st.drillBusy ? '正在出题…' : '还没有句子：点上面「出第一句」',
+      })
+    }
+
+    const list = wrap.createEl('div', { cls: 'elc-drill-list' })
+    const order = items.map((_, i) => i).reverse()
+    order.forEach((i) => {
+      const it = items[i]
+      const row = list.createEl('div', { cls: 'elc-drill-item' })
+      const zh = row.createEl('div', { cls: 'elc-drill-zh' })
+      zh.createEl('i', { text: String(i + 1) })
+      zh.createEl('span', { text: it.zh })
+
+      const ta = row.createEl('textarea', { cls: 'elc-drill-input' })
+      ta.rows = 2
+      ta.placeholder = '翻成英文…'
+      ta.value = it.my || ''
+      ta.oninput = () => {
+        it.my = ta.value
+      }
+      ta.onblur = () => {
+        this.plugin.saveDrill(st.topic, st.drill)
+      }
+      if (st.drillFocus === i) {
+        st.drillFocus = -1
+        try {
+          ta.focus()
+        } catch (e) {}
+      }
+
+      const acts = row.createEl('div', { cls: 'elc-drill-acts' })
+      const hintBtn = acts.createEl('button', { cls: 'elc-btn', text: '提示' })
+      const keyBtn = acts.createEl('button', { cls: 'elc-btn', text: '参考答案' })
+      const checkBtn = acts.createEl('button', {
+        cls: 'elc-btn is-on',
+        text: st.drillChecking === i ? '检查中…' : '检查',
+      })
+      checkBtn.disabled = st.drillChecking === i
+      const vb = acts.createEl('span', { cls: 'elc-drill-verdict' })
+
+      const hintBox = row.createEl('div', { cls: 'elc-drill-hint is-hidden', text: `提示：${it.hint || '—'}` })
+      const keyBox = row.createEl('div', { cls: 'elc-drill-key is-hidden' })
+      keyBox.createEl('b', { text: '参考：' })
+      keyBox.createEl('span', { text: it.key })
+      const fb = row.createEl('div', { cls: 'elc-drill-fb is-hidden' })
+
+      const paintVerdict = () => {
+        if (!it.verdict) {
+          vb.setText('')
+          vb.className = 'elc-drill-verdict'
+          fb.addClass('is-hidden')
+          fb.empty()
+          return
+        }
+        const label = it.verdict === 'ok' ? '✓ 地道' : it.verdict === 'close' ? '△ 差一点' : '✗ 跑偏'
+        vb.setText(label)
+        vb.className = `elc-drill-verdict is-${it.verdict}`
+        fb.empty()
+        fb.removeClass('is-hidden')
+        if (it.fix) fb.createEl('div', { cls: 'elc-drill-fb-fix', text: it.fix })
+        if (it.note) fb.createEl('div', { cls: 'elc-drill-fb-note', text: it.note })
+      }
+      paintVerdict()
+
+      hintBtn.onclick = () => {
+        const hide = !hintBox.hasClass('is-hidden')
+        hintBox.toggleClass('is-hidden', hide)
+      }
+      keyBtn.onclick = () => {
+        const hide = !keyBox.hasClass('is-hidden')
+        keyBox.toggleClass('is-hidden', hide)
+      }
+      checkBtn.onclick = async () => {
+        const mine = ta.value.trim()
+        if (!mine) {
+          new Notice('先写一句再查')
+          return
+        }
+        it.my = mine
+        st.drillChecking = i
+        checkBtn.setText('检查中…')
+        checkBtn.disabled = true
+        try {
+          const prompt = buildDrillCheck({
+            topicId: st.topic,
+            level: st.level,
+            zh: it.zh,
+            key: it.key,
+            mine,
+          })
+          const raw = await this.plugin.aiChatRetry(
+            [{ role: 'system', content: prompt.system }, ...prompt.messages],
+            prompt.temperature,
+            { tries: 2, label: '造句检查' },
+          )
+          const out = parseDrillCheck(raw)
+          it.verdict = out.verdict
+          it.fix = out.fix
+          it.note = out.note
+          paintVerdict()
+          await this.plugin.saveDrill(st.topic, st.drill)
+        } catch (e) {
+          new Notice(`检查失败：${e.message || e}`)
+        } finally {
+          st.drillChecking = -1
+          checkBtn.setText('检查')
+          checkBtn.disabled = false
+        }
+      }
+    })
+
+    // 右下角笔记：与阅读页同一套浮窗（.elc-float）
+    const noteCard = wrap.createEl('div', { cls: 'elc-float elc-drill-note' })
+    if (st.noteCollapsed !== false) noteCard.addClass('is-collapsed')
+    const nhead = noteCard.createEl('div', { cls: 'elc-notes-head' })
+    const nlabel = nhead.createEl('div', { cls: 'elc-notes-label' })
+    nlabel.createEl('b', { text: '我的笔记' })
+    const nstate = nlabel.createEl('span', { cls: 'elc-notes-state', text: '' })
+    const nbox = noteCard.createEl('div', { cls: 'elc-notes-body' })
+    nbox.createEl('div', {
+      cls: 'elc-notes-hint',
+      text: '只写进这篇话题笔记的「造句笔记」，不发给模型',
+    })
+    const nta = nbox.createEl('textarea', { cls: 'elc-notes-input' })
+    nta.rows = 12
+    nta.placeholder = '今天卡住的点、想记住的搭配…'
+
+    if (st.noteText == null) {
+      st.noteText = ''
+      if (st.packFile) {
+        st.noteText = await this.plugin.readTopicSection(st.packFile, '造句笔记')
+        if (st.noteText) txt(nstate, '已保存')
+      }
+    }
+    nta.value = st.noteText || ''
+
+    let nTimer = null
+    const flushNote = async () => {
+      if (!st.packFile) {
+        txt(nstate, '这个话题还没有笔记文件')
+        return
+      }
+      txt(nstate, '保存中…')
+      const ok = await this.plugin.writeTopicSection(st.packFile, '造句笔记', nta.value)
+      txt(nstate, ok ? '已保存' : '保存失败')
+    }
+    nta.addEventListener('input', () => {
+      st.noteText = nta.value
+      txt(nstate, '未保存')
+      clearTimeout(nTimer)
+      nTimer = setTimeout(flushNote, 700)
+    })
+    nta.addEventListener('blur', () => {
+      clearTimeout(nTimer)
+      if (nstate.textContent !== '已保存') flushNote()
+    })
+
+    nhead.onclick = (e) => {
+      if (e.target.closest?.('button')) return
+      st.noteCollapsed = !noteCard.hasClass('is-collapsed')
+      noteCard.toggleClass('is-collapsed', st.noteCollapsed)
+      if (!st.noteCollapsed) nta.focus()
+    }
+  }
+
+  renderPack(wrap, st) {
+    if (!st.pack || !st.pack.length) return
+    const box = wrap.createEl('div', { cls: `elc-pack${st.packMasked ? ' is-masked' : ''}` })
+    const head = box.createEl('div', { cls: 'elc-pack-head' })
+    head.createEl('b', { text: '📖 背诵材料' })
+    head.createEl('span', { text: `${st.pack.length} 题 · 6.5–7 分范文` })
+    const tools = head.createEl('div', { cls: 'elc-pack-tools' })
+    const maskBtn = tools.createEl('button', {
+      cls: `elc-btn${st.packMasked ? ' is-on' : ''}`,
+      text: st.packMasked ? '显示答案' : '遮住答案',
+    })
+    maskBtn.onclick = () => {
+      st.packMasked = !st.packMasked
+      this.keepScroll()
+      this.render()
+    }
+    if (st.packFile) {
+      const openBtn = tools.createEl('button', { cls: 'elc-btn', text: '笔记里打开' })
+      openBtn.onclick = () => {
+        this.app.workspace.openLinkText(st.packFile.replace(/\.md$/i, ''), '', false)
+      }
+    }
+    const list = box.createEl('div', { cls: 'elc-pack-list' })
+    for (let i = 0; i < st.pack.length; i++) {
+      const it = st.pack[i]
+      const row = list.createEl('div', { cls: 'elc-pack-item' })
+      const q = row.createEl('div', { cls: 'elc-pack-q' })
+      q.createEl('i', { text: String(i + 1) })
+      q.createEl('span', { text: it.q })
+      const sp = q.createEl('button', { cls: 'elc-dialog-speak', text: '朗读' })
+      sp.title = '听这句范文'
+      sp.onclick = (ev) => {
+        ev.stopPropagation()
+        this.speakDialog(it.a)
+      }
+      row.createEl('div', { cls: 'elc-pack-a', text: it.a })
+      if (it.key) row.createEl('div', { cls: 'elc-pack-key', text: it.key })
+
+      if (it.mine && st.packEdit !== i) {
+        const mine = row.createEl('div', { cls: 'elc-pack-mine' })
+        const mh = mine.createEl('div', { cls: 'elc-pack-mine-head' })
+        mh.createEl('b', { text: '我的版本' })
+        const sp2 = mh.createEl('button', { cls: 'elc-dialog-speak', text: '朗读' })
+        sp2.title = '听我的版本'
+        sp2.onclick = (ev) => {
+          ev.stopPropagation()
+          this.speakDialog(it.mine)
+        }
+        const re = mh.createEl('button', { cls: 'elc-btn elc-pack-act', text: '重写' })
+        re.onclick = (ev) => {
+          ev.stopPropagation()
+          st.packEdit = i
+          st.packDraft = ''
+          this.keepScroll()
+          this.render()
+        }
+        mine.createEl('div', { cls: 'elc-pack-mine-body', text: it.mine })
+      } else if (!it.mine && st.packEdit !== i) {
+        const add = row.createEl('button', { cls: 'elc-btn elc-pack-act', text: '✎ 按我的情况写' })
+        add.onclick = (ev) => {
+          ev.stopPropagation()
+          st.packEdit = i
+          st.packDraft = ''
+          this.keepScroll()
+          this.render()
+        }
+      }
+
+      if (st.packEdit === i) {
+        const form = row.createEl('div', { cls: 'elc-pack-form' })
+        const ta = form.createEl('textarea', { cls: 'elc-coach-input' })
+        ta.rows = 3
+        ta.placeholder = '用中文写你的真实情况，例如：我在深圳做前端两年，主要写 React，最近在带一个实习生'
+        ta.value = st.packDraft || ''
+        ta.oninput = () => {
+          st.packDraft = ta.value
+        }
+        ta.onclick = (ev) => ev.stopPropagation()
+        const acts = form.createEl('div', { cls: 'elc-pack-form-acts' })
+        const go = acts.createEl('button', {
+          cls: 'elc-btn is-on',
+          text: st.packBusy === i ? '生成中…' : '生成我的版本',
+        })
+        go.disabled = st.packBusy === i
+        go.onclick = async (ev) => {
+          ev.stopPropagation()
+          const facts = ta.value.trim()
+          if (!facts) {
+            new Notice('先用中文写两句你的情况')
+            return
+          }
+          st.packBusy = i
+          st.packDraft = facts
+          this.keepScroll()
+          this.render()
+          try {
+            const prompt = buildPersonalAnswer({
+              topicId: st.topic,
+              level: st.level,
+              question: it.q,
+              facts,
+              sample: it.a,
+            })
+            const raw = await this.plugin.aiChatRetry(
+              [{ role: 'system', content: prompt.system }, ...prompt.messages],
+              prompt.temperature,
+              { tries: 3, label: '个人版答案' },
+            )
+            const ans = parsePersonal(raw)
+            if (!ans) {
+              new Notice('这次没写好，换个说法再点一次')
+              return
+            }
+            const ok = await this.plugin.savePackAnswer(st.packFile, it.q, ans)
+            if (!ok) {
+              new Notice('没在笔记里找到这道题')
+              return
+            }
+            const packs = await this.plugin.loadTopicPacks()
+            const p = packs[st.topic]
+            if (p) st.pack = p.items
+            st.packEdit = -1
+            new Notice('已写进笔记')
+          } catch (e) {
+            new Notice(`生成失败：${e.message || e}`)
+          } finally {
+            st.packBusy = -1
+            this.keepScroll()
+            this.render()
+          }
+        }
+        const cancel = acts.createEl('button', { cls: 'elc-btn', text: '取消' })
+        cancel.onclick = (ev) => {
+          ev.stopPropagation()
+          st.packEdit = -1
+          st.packDraft = ''
+          this.render()
+        }
+      }
+
+      row.onclick = () => {
+        if (st.packMasked) row.toggleClass('is-open', !row.hasClass('is-open'))
+      }
+    }
+  }
+
+  renderMaterial(wrap, st, data) {    const block = (title, hint) => {
+      const box = wrap.createEl('div', { cls: 'elc-mat-block' })
+      const h = box.createEl('div', { cls: 'elc-mat-head' })
+      h.createEl('b', { text: title })
+      if (hint) h.createEl('span', { text: hint })
+      return box
+    }
+    if (data.questions?.length) {
+      const box = block('常问题', `${data.questions.length} 个`)
+      for (const q of data.questions) {
+        const row = box.createEl('div', { cls: 'elc-mat-q' })
+        row.createEl('div', { cls: 'elc-mat-en', text: q.q })
+        if (q.hint) row.createEl('div', { cls: 'elc-mat-hint', text: q.hint })
+      }
+    }
+    if (data.collocations?.length) {
+      const box = block('高频搭配', `${data.collocations.length} 条`)
+      for (const c of data.collocations) {
+        const row = box.createEl('div', { cls: 'elc-mat-c' })
+        const l1 = row.createEl('div', { cls: 'elc-mat-c-top' })
+        l1.createEl('b', { text: c.en })
+        if (c.zh) l1.createEl('span', { text: c.zh })
+        if (c.ex) row.createEl('div', { cls: 'elc-mat-ex', text: c.ex })
+      }
+    }
+    if (data.patterns?.length) {
+      const box = block('加分句式', `${data.patterns.length} 条`)
+      for (const p of data.patterns) {
+        const row = box.createEl('div', { cls: 'elc-mat-c' })
+        row.createEl('div', { cls: 'elc-mat-en', text: p.en })
+        if (p.note) row.createEl('div', { cls: 'elc-mat-hint', text: p.note })
+      }
+    }
+    if (data.followups?.length) {
+      const box = block('可能被追问', `${data.followups.length} 个`)
+      for (const f of data.followups) box.createEl('div', { cls: 'elc-mat-ex', text: `· ${f}` })
+    }
+  }
+
+  // ---------- ② 英文对话 ----------
+  async renderTalk(body, st, tp) {
+    const say = this.plugin.settings.dialogAutoSpeak !== false
+    const label = tp ? `${tp.zh} · ${tp.en}` : '自由对话'
+    const wrap = body.createEl('div', { cls: 'elc-dialog' })
+
+    // 小抄
+    const cheat = wrap.createEl('div', { cls: 'elc-cheat' })
+    const chead = cheat.createEl('div', { cls: 'elc-cheat-head' })
+    chead.createEl('b', { text: '小抄' })
+    const fold = chead.createEl('button', { cls: 'elc-btn elc-cheat-fold', text: '收起' })
+    const cbody = cheat.createEl('div', { cls: 'elc-cheat-body' })
+    if (st.materials?.data?.collocations?.length) {
+      for (const c of st.materials.data.collocations.slice(0, 4)) {
+        const chip = cbody.createEl('span', { cls: 'elc-cheat-chip' })
+        chip.createEl('b', { text: c.en })
+        if (c.zh) chip.createEl('i', { text: c.zh })
+      }
+    } else if (tp?.qs?.length) {
+      for (const q of tp.qs.slice(0, 3)) cbody.createEl('div', { cls: 'elc-cheat-q', text: `· ${q}` })
+    } else {
+      cbody.createEl('div', { cls: 'elc-cheat-q', text: '随便聊，想停就点「结束」' })
+    }
+    fold.onclick = () => {
+      const hide = !cbody.hasClass('is-hidden')
+      cbody.toggleClass('is-hidden', hide)
+      fold.setText(hide ? '展开' : '收起')
+    }
+
+    let startBtn = null
+    if (!st.turns.length) {
+      const srow = wrap.createEl('div', { cls: 'elc-dialog-startrow' })
+      startBtn = srow.createEl('button', { cls: 'elc-btn elc-dialog-start', text: '▶ 开始对话' })
+      startBtn.onclick = () => startSession()
+    }
+
+    const thread = wrap.createEl('div', { cls: 'elc-dialog-thread' })
+    const composer = wrap.createEl('div', { cls: 'elc-dialog-composer' })
+    const mic = composer.createEl('button', { cls: 'elc-btn elc-dialog-mic', text: '🎤 说话' })
+    mic.title = '点一下开始录音，再点一下停止并识别'
+    const input = composer.createEl('textarea', { cls: 'elc-dialog-input' })
+    input.rows = 2
+    input.placeholder = '说一句，或直接打字…（⌘/Ctrl + Enter 发送）'
+    input.value = st.text || ''
+    const sendBtn = composer.createEl('button', { cls: 'elc-btn is-on elc-dialog-send', text: '发送' })
+    const footer = wrap.createEl('div', { cls: 'elc-dialog-footer' })
+    const endBtn = footer.createEl('button', { cls: 'elc-btn', text: '结束' })
+    endBtn.title = '结束本场对话，不做总结'
+    const finish = footer.createEl('button', { cls: 'elc-btn', text: '结束并总结' })
+    if (st.turns.length) {
+      const restart = footer.createEl('button', { cls: 'elc-btn', text: '重开' })
+      restart.onclick = () => {
+        st.turns = []
+        st.summary = null
+        st.ended = false
+        st.busy = false
+        st.text = ''
+        this.render()
+      }
+    }
+    const status = footer.createEl('span', { cls: 'elc-dialog-status', text: '' })
+
+    const scroll = () => {
+      thread.scrollTop = thread.scrollHeight
+    }
+
+    const paint = (t) => {
+      const row = thread.createEl('div', { cls: `elc-dialog-turn is-${t.role}` })
+      const who = row.createEl('div', { cls: 'elc-dialog-who' })
+      who.createEl('span', { text: t.role === 'user' ? '我' : '对方' })
+      if (t.role !== 'user') {
+        const sp = who.createEl('button', { cls: 'elc-dialog-speak', text: '朗读' })
+        sp.title = '重听这句'
+        sp.onclick = () => this.speakDialog(t.text)
+      }
+      row.createEl('div', { cls: 'elc-dialog-bubble', text: t.text })
+      if (t.fix || t.better) {
+        const fb = row.createEl('div', { cls: 'elc-dialog-fb' })
+        if (t.fix) {
+          const l = fb.createEl('div', { cls: 'elc-dialog-fb-line' })
+          l.createEl('i', { text: '改：' })
+          l.createEl('span', { text: t.fix })
+        }
+        if (t.better) {
+          const l = fb.createEl('div', { cls: 'elc-dialog-fb-line' })
+          l.createEl('i', { text: '更自然：' })
+          l.createEl('span', { text: t.better })
+        }
+      }
+      scroll()
+      return row
+    }
+
+    const paintSummary = (data, path) => {
+      const card = thread.createEl('div', { cls: 'elc-dialog-summary' })
+      card.createEl('b', { text: `小结 · 自评 ${data.band || '—'}` })
+      if (data.verdict) card.createEl('div', { cls: 'elc-dialog-sum-verdict', text: data.verdict })
+      for (const p of data.phrases || []) card.createEl('div', { cls: 'elc-dialog-sum-line', text: `· ${p}` })
+      for (const f of data.fixes || []) {
+        card.createEl('div', { cls: 'elc-dialog-sum-line', text: `↳ ${f.you} → ${f.better}` })
+      }
+      if (path) {
+        const open = card.createEl('button', { cls: 'elc-btn elc-dialog-open', text: '打开记录' })
+        open.onclick = () => this.app.workspace.openLinkText(path, '', false)
+      }
+      return card
+    }
+
+    const setBusy = () => {
+      const lock = st.busy || st.ended
+      dis(input, lock)
+      dis(sendBtn, lock)
+      dis(mic, lock)
+      dis(endBtn, st.busy || st.ended)
+      dis(finish, st.busy)
+      if (startBtn) dis(startBtn, lock)
+      mic.setText(st.rec ? '⏹ 停止' : '🎤 说话')
+      mic.toggleClass('is-rec', Boolean(st.rec))
+    }
+
+    const topicArgs = () => ({
+      topicId: tp ? st.topic : '',
+      sceneId: 'custom',
+      level: st.level,
+    })
+
+    const turn = async (text) => {
+      const clean = String(text || '').trim()
+      if (!clean || st.busy || st.ended) return
+      st.turns.push({ role: 'user', text: clean })
+      st.text = ''
+      input.value = ''
+      const userRow = paint({ role: 'user', text: clean })
+      st.busy = true
+      setBusy()
+      status.setText('对方在想…')
+      try {
+        const history = st.turns.slice(0, -1)
+        const prompt = buildTurn({ ...topicArgs(), history, userText: clean })
+        let raw = await this.plugin.aiChatRetry(
+          [{ role: 'system', content: prompt.system }, ...prompt.messages],
+          prompt.temperature,
+          { tries: 3, label: '对话' },
+        )
+        let out = parseTurn(raw)
+        if (isEcho(out.reply, clean)) {
+          try {
+            const retry = buildTurn({ ...topicArgs(), history, userText: clean, retryEcho: true })
+            const raw2 = await this.plugin.aiChatRetry(
+              [{ role: 'system', content: retry.system }, ...retry.messages],
+              retry.temperature,
+              { tries: 2, label: '对话重问' },
+            )
+            const out2 = parseTurn(raw2)
+            if (out2.reply && !isEcho(out2.reply, clean)) {
+              out = { reply: out2.reply, fix: out.fix || out2.fix, better: out.better || out2.better }
+            } else if (out2.fix || out2.better) {
+              out = { reply: out.reply, fix: out.fix || out2.fix, better: out.better || out2.better }
+            }
+          } catch (e) {}
+        }
+        const mine = st.turns[st.turns.length - 1]
+        mine.fix = out.fix
+        mine.better = out.better
+        if (userRow && (out.fix || out.better)) {
+          const fb = userRow.createEl('div', { cls: 'elc-dialog-fb' })
+          if (out.fix) {
+            const l = fb.createEl('div', { cls: 'elc-dialog-fb-line' })
+            l.createEl('i', { text: '改：' })
+            l.createEl('span', { text: out.fix })
+          }
+          if (out.better) {
+            const l = fb.createEl('div', { cls: 'elc-dialog-fb-line' })
+            l.createEl('i', { text: '更自然：' })
+            l.createEl('span', { text: out.better })
+          }
+        }
+        st.turns.push({ role: 'assistant', text: out.reply || '…' })
+        paint({ role: 'assistant', text: out.reply || '…' })
+        if (say) this.speakDialog(out.reply)
+        status.setText(`已聊 ${userTurnCount(st.turns)} 轮`)
+      } catch (e) {
+        status.setText(`请求失败：${e.message || e}`)
+        new Notice(`对话请求失败：${e.message || e}`)
+      } finally {
+        st.busy = false
+        setBusy()
+      }
+    }
+
+    const startSession = async () => {
+      if (st.busy) return
+      st.turns = []
+      st.summary = null
+      st.ended = false
+      thread.empty()
+      if (startBtn) {
+        startBtn.remove()
+        startBtn = null
+      }
+      st.busy = true
+      setBusy()
+      status.setText('对方正在开口…')
+      try {
+        const prompt = buildTurn({ ...topicArgs(), opener: true })
+        const raw = await this.plugin.aiChatRetry(
+          [{ role: 'system', content: prompt.system }, ...prompt.messages],
+          prompt.temperature,
+          { tries: 3, label: '对话开场' },
+        )
+        const out = parseTurn(raw)
+        const text = out.reply || 'Hi! Tell me a little about yourself.'
+        st.turns.push({ role: 'assistant', text })
+        paint({ role: 'assistant', text })
+        if (say) this.speakDialog(text)
+        status.setText('轮到你了')
+      } catch (e) {
+        status.setText(`开场失败：${e.message || e}`)
+        new Notice(`开场失败：${e.message || e}`)
+      } finally {
+        st.busy = false
+        setBusy()
+      }
+    }
+
+    const sendNow = () => {
+      if (st.busy || st.ended) return
+      const text = input.value.trim()
+      if (!text) return
+      if (!st.turns.length) {
+        startSession().then(() => turn(text))
+        return
+      }
+      turn(text)
+    }
+    sendBtn.onclick = sendNow
+    input.oninput = () => {
+      st.text = input.value
+    }
+    input.onkeydown = (e) => {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault()
+        sendNow()
+      }
+    }
+
+    mic.onclick = async () => {
+      if (st.rec) {
+        st.rec.stop()
+        return
+      }
+      if (st.busy || st.ended) return
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+        status.setText('这个环境不支持录音，直接打字也一样练')
+        return
+      }
+      let stream = null
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+        const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : MediaRecorder.isTypeSupported('audio/mp4')
+            ? 'audio/mp4'
+            : ''
+        const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
+        const chunks = []
+        rec.ondataavailable = (e) => {
+          if (e.data && e.data.size) chunks.push(e.data)
+        }
+        rec.onstop = async () => {
+          st.rec = null
+          try {
+            stream.getTracks().forEach((t) => t.stop())
+          } catch (e) {}
+          if (rid !== this._dialogRid) return
+          setBusy()
+          const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' })
+          if (blob.size < 2048) {
+            status.setText('太短了，再说一次')
+            return
+          }
+          const dir = `${this.plugin.base('_elc')}/dialog/tmp`
+          try {
+            await this.plugin.ensureDir(dir)
+            const ext = /mp4/.test(rec.mimeType || '') ? 'm4a' : 'webm'
+            const rel = `${dir}/${Date.now()}.${ext}`
+            await this.app.vault.adapter.writeBinary(rel, await blob.arrayBuffer())
+            status.setText('识别中…（首次要加载模型，等一下）')
+            const said = await this.plugin.transcribeAudio(rel)
+            try {
+              await this.app.vault.adapter.remove(rel)
+            } catch (e) {}
+            if (!said) {
+              status.setText('没听清，再来一次或直接打字')
+              return
+            }
+            input.value = said
+            st.text = said
+            try {
+              input.focus()
+              input.setSelectionRange(said.length, said.length)
+            } catch (e) {}
+            status.setText('识别好了：确认或改完再点「发送」（⌘/Ctrl + Enter）')
+          } catch (e) {
+            status.setText(`识别失败：${e.message || e}`)
+          }
+        }
+        rec.start()
+        st.rec = rec
+        setBusy()
+        status.setText('录音中…说完点「停止」')
+      } catch (e) {
+        try {
+          if (stream) stream.getTracks().forEach((t) => t.stop())
+        } catch (_) {}
+        status.setText(`麦克风打不开：${e.message || e}`)
+      }
+    }
+
+    const rid = (this._dialogRid = (this._dialogRid || 0) + 1)
+
+    endBtn.onclick = () => {
+      if (st.busy) return
+      if (!st.turns.length) {
+        status.setText('还没开始，先点「开始对话」')
+        return
+      }
+      if (this.dialogAudio) {
+        this.dialogAudio.pause()
+        this.dialogAudio = null
+      }
+      st.ended = true
+      setBusy()
+      status.setText('本场已结束（未总结）· 想复盘可点「结束并总结」')
+    }
+
+    finish.onclick = async () => {
+      if (st.busy) return
+      const users = userTurnCount(st.turns)
+      if (!users) {
+        status.setText('还没说话，先聊两句再总结')
+        return
+      }
+      st.busy = true
+      setBusy()
+      status.setText('正在生成小结…')
+      try {
+        const prompt = buildSummary({ sceneId: 'custom', level: st.level, turns: st.turns })
+        const raw = await this.plugin.aiChatRetry(
+          [{ role: 'system', content: prompt.system }, ...prompt.messages],
+          prompt.temperature,
+          { tries: 3, label: '对话小结' },
+        )
+        const data = parseSummary(raw)
+        const day = dayKey(Date.now())
+        const md = summaryMarkdown({
+          date: day,
+          sceneId: 'custom',
+          level: st.level,
+          data,
+          turns: st.turns,
+          label,
+        })
+        const path = await this.plugin.saveDialogLog(md, `${day}-${st.topic}`)
+        st.summary = { data, path }
+        paintSummary(data, path)
+        scroll()
+        status.setText(`已写入 ${path}`)
+      } catch (e) {
+        status.setText(`小结失败：${e.message || e}`)
+        new Notice(`小结失败：${e.message || e}`)
+      } finally {
+        st.busy = false
+        setBusy()
+      }
+    }
+
+    for (const t of st.turns) paint(t)
+    if (st.summary) paintSummary(st.summary.data, st.summary.path)
+    setBusy()
+    if (!st.turns.length) status.setText('点「开始对话」，对方会先开口')
+    else if (st.ended) status.setText('本场已结束（未总结）· 想复盘可点「结束并总结」')
+    scroll()
   }
 
   async renderHome(body) {
@@ -4168,13 +5902,27 @@ class ElcView extends ItemView {
     await this.plugin.loadVocabScripts()
 
     const actions = body.createEl('div', { cls: 'elc-home-actions' })
-    const impBtn = actions.createEl('button', { cls: 'elc-tab elc-import-btn', text: '+ 导入材料' })
+    const btnRow = actions.createEl('div', { cls: 'elc-home-btns' })
+    const impBtn = btnRow.createEl('button', { cls: 'elc-tab elc-import-btn', text: '+ 导入材料' })
     impBtn.onclick = () =>
       new ImportModal(this.app, this.plugin, 'reading', async (path) => {
         const next = await this.plugin.loadLibrary(true)
         const hit = [...next.reading, ...next.listening].find((a) => a.path === path)
         if (hit) this.openItem(hit.type === 'listening' ? 'listening' : 'reading', hit)
       }).open()
+
+    // 百句入口：与「导入材料」同一排的一个按钮，不占统计、不占最近阅读
+    const book = await this.plugin.loadBook()
+    if (book.items.length) {
+      const bprog = await this.plugin.loadBookProgress()
+      const doneN = Object.keys(bprog.items || {}).length
+      const bookBtn = btnRow.createEl('button', {
+        cls: 'elc-tab elc-import-btn',
+        text: BOOK.label,
+      })
+      bookBtn.title = `${book.items.length} 个句子 · 已学 ${doneN}`
+      bookBtn.onclick = () => this.go('book')
+    }
     actions.createEl('span', { cls: 'elc-home-hint', text: '导入会在这个目录里生成一个 Markdown' })
 
     const queue = await this.plugin.reviewQueue()
@@ -4318,24 +6066,235 @@ class ElcView extends ItemView {
       }
     }
 
-    const recent = [...lib.reading, ...lib.listening]
-      .sort((a, b) => Number(b.mtime || 0) - Number(a.mtime || 0))
+    const all = [...lib.reading, ...lib.listening]
+    const recent = (await this.plugin.loadRecent())
+      .map((r) => ({ rec: r, it: all.find((a) => a.path === r.path) }))
+      .filter((x) => x.it)
       .slice(0, 3)
-    body.createEl('div', { cls: 'elc-sec-title', text: '最近新增' })
+    body.createEl('div', { cls: 'elc-sec-title', text: '最近阅读' })
     if (!recent.length) {
-      body.createEl('div', { cls: 'elc-empty', text: '还没有材料，点上方「导入材料」开始' })
+      body.createEl('div', {
+        cls: 'elc-empty',
+        text: '还没有读过任何一篇；点开阅读或听力里的文章后会出现在这里',
+      })
     }
-    for (const it of recent) {
-      const kind = it.type === 'listening' || String(it.path).startsWith(`${this.plugin.base('听力')}/`) ? 'listening' : 'reading'
+    for (const { rec, it } of recent) {
+      const kind =
+        it.type === 'listening' || String(it.path).startsWith(`${this.plugin.base('听力')}/`)
+          ? 'listening'
+          : 'reading'
       const card = body.createEl('div', { cls: 'elc-card' })
       titleNode(card, it, 'elc-card-title')
       card.createEl('div', {
         cls: 'elc-card-meta',
-        text: `${kind === 'listening' ? '听力' : '阅读'} · ${it.paragraphs.length} 段 · ${it.vocab.length} 词条`,
+        text: `${kind === 'listening' ? '听力' : '阅读'} · ${it.paragraphs.length} 段 · ${it.vocab.length} 词条 · ${relTime(rec.at)}`,
       })
       card.onclick = () => this.openItem(kind, it)
     }
     body.createEl('div', { cls: 'elc-foot', text: '材料来自 vault 里的 Markdown；词条表手改即生效。' })
+  }
+
+  /* ---------------- 雅思百句（独立书架，不混入阅读/听力） ---------------- */
+
+  async renderBook(body) {
+    const book = await this.plugin.loadBook()
+    const items = book.items
+    const prog = await this.plugin.loadBookProgress()
+    const doneSet = new Set(Object.keys(prog.items || {}))
+    const coreCount = items.reduce((n, it) => n + (it.vocab || []).length, 0)
+    const groupCount = items.reduce((n, it) => n + (it.wordGroups || []).length, 0)
+    const groupWordCount = items.reduce(
+      (n, it) => n + (it.wordGroups || []).reduce((m, g) => m + g.words.length, 0),
+      0,
+    )
+    const learned = items.filter((it) => doneSet.has(String(it.seq || it.path))).length
+    const next = items.find((it) => !doneSet.has(String(it.seq || it.path))) || items[0]
+
+    const hero = body.createEl('div', { cls: 'elc-book-hero' })
+    hero.createEl('div', { cls: 'elc-book-hero-title', text: BOOK.label })
+    hero.createEl('div', {
+      cls: 'elc-book-hero-sub',
+      text: `${items.length} 个句子 · ${coreCount} 个核心词 · ${groupCount} 组主题词群（${groupWordCount} 词）`,
+    })
+    const bar = hero.createEl('div', { cls: 'elc-book-prog' })
+    const fill = bar.createEl('i')
+    fill.style.width = `${items.length ? (learned / items.length) * 100 : 0}%`
+    hero.createEl('div', {
+      cls: 'elc-book-prog-txt',
+      text: learned ? `已学 ${learned} / ${items.length}` : '还没开始，从第一句来',
+    })
+    if (next) {
+      const go = hero.createEl('button', {
+        cls: 'elc-btn is-on',
+        text: learned ? `继续：${next.seq} · 第 ${items.indexOf(next) + 1} 句` : '从第一句开始',
+      })
+      go.onclick = () => this.openBook(next)
+    }
+    const bq = await this.plugin.bookQueue()
+    if (bq.due.length) {
+      const rd = hero.createEl('button', {
+        cls: 'elc-btn',
+        text: `今日该复习 ${bq.due.length} 句 · ${bq.dueEntries} 词`,
+      })
+      rd.onclick = () => this.startEntrySession(bq.due[0].item)
+    }
+
+    const grid = body.createEl('div', { cls: 'elc-book-grid' })
+    for (const it of items) {
+      const n = Number(String(it.seq || '').replace(/\D+/g, '')) || 0
+      const cell = grid.createEl('button', {
+        cls: 'elc-book-cell' + (doneSet.has(String(it.seq || it.path)) ? ' is-done' : ''),
+        text: String(n).padStart(2, '0'),
+      })
+      cell.title = `${it.seq || ''} · ${it.title}`
+      cell.onclick = () => this.openBook(it)
+    }
+  }
+
+  async renderBookPage(body) {
+    const book = await this.plugin.loadBook()
+    const items = book.items
+    const it = items.find((x) => x.path === this.current?.path) || this.current
+    if (!it) return this.go('book')
+    this.current = it
+    const idx = items.indexOf(it)
+    const key = String(it.seq || it.path)
+    const prog = await this.plugin.loadBookProgress()
+    const learned = !!prog.items?.[key]
+    const p1 = it.paragraphs[0] || { text: '' }
+    const p2 = it.paragraphs[1]
+    const p3 = it.paragraphs[2]
+    const zh = (it.translations || []).find((t) => Number(t.paragraphId) === Number(p1.id))?.zh || ''
+
+    const bar = body.createEl('div', { cls: 'elc-book-bar' })
+    const back = bar.createEl('button', { cls: 'elc-btn', text: '‹ 目录' })
+    back.onclick = () => this.go('book')
+    bar.createEl('div', { cls: 'elc-book-pos', text: `${it.seq || ''} · ${idx + 1} / ${items.length}` })
+    const prev = bar.createEl('button', { cls: 'elc-btn', text: '上一句' })
+    prev.disabled = idx <= 0
+    prev.onclick = () => this.openBook(items[idx - 1])
+    const next = bar.createEl('button', { cls: 'elc-btn', text: '下一句' })
+    next.disabled = idx >= items.length - 1
+    next.onclick = () => this.openBook(items[idx + 1])
+
+    const card = body.createEl('div', { cls: 'elc-book-sent' })
+    const line = card.createEl('div', { cls: 'elc-book-sent-text' })
+    paintVocab(line, p1.text, it.vocab, (v) =>
+      new WordModal(this.app, this.plugin, v, it.title, it, () => this.refreshCurrent()).open(),
+    )
+    const tools = card.createEl('div', { cls: 'elc-book-sent-tools' })
+    const say = tools.createEl('button', { cls: 'elc-btn', text: '读原句' })
+    say.onclick = () => this.speakWord(p1.text)
+    if (it.source) tools.createEl('span', { cls: 'elc-book-src', text: it.source })
+    if (zh) {
+      const zhBox = card.createEl('div', { cls: 'elc-book-zh is-off', text: zh })
+      const zbtn = tools.createEl('button', { cls: 'elc-btn', text: '显示译文' })
+      zbtn.onclick = () => {
+        const off = zhBox.hasClass('is-off')
+        zhBox.toggleClass('is-off', !off)
+        txt(zbtn, off ? '收起译文' : '显示译文')
+      }
+    }
+
+    if ((it.vocab || []).length) {
+      const sec = body.createEl('div', { cls: 'elc-book-sec' })
+      sec.createEl('div', { cls: 'elc-book-sec-title', text: `核心词 ${it.vocab.length}` })
+      const chips = sec.createEl('div', { cls: 'elc-book-chips' })
+      for (const v of it.vocab) {
+        const chip = chips.createEl('button', { cls: 'elc-book-chip' })
+        chip.createEl('b', { text: v.word })
+        chip.createEl('span', { text: shortGloss(v.core || v.meaning || '') })
+        chip.onclick = () =>
+          new WordModal(this.app, this.plugin, v, it.title, it, () => this.refreshCurrent()).open()
+      }
+    }
+
+    if ((it.wordGroups || []).length) {
+      const sec = body.createEl('div', { cls: 'elc-book-sec' })
+      sec.createEl('div', {
+        cls: 'elc-book-sec-title',
+        text: `主题词群 ${it.wordGroups.length} 组 · ${it.wordGroups.reduce((n, g) => n + g.words.length, 0)} 词`,
+      })
+      for (const g of it.wordGroups) {
+        const wrap = sec.createEl('details', { cls: 'elc-book-group' })
+        const sum = wrap.createEl('summary')
+        sum.createEl('span', { cls: 'elc-book-group-name', text: g.label })
+        sum.createEl('span', { cls: 'elc-book-group-n', text: `${g.words.length}` })
+        const rows = wrap.createEl('div', { cls: 'elc-book-words' })
+        for (const w of g.words) {
+          const row = rows.createEl('button', { cls: 'elc-book-word' })
+          row.createEl('b', { text: w.word })
+          if (w.phonetic) row.createEl('i', { text: w.phonetic })
+          row.createEl('span', { text: w.meaning || '' })
+          row.onclick = () =>
+            new WordModal(this.app, this.plugin, w, it.title, it, () => this.refreshCurrent()).open()
+        }
+      }
+    }
+
+    if (p2?.text) {
+      const sec = body.createEl('div', { cls: 'elc-book-sec' })
+      const det = sec.createEl('details', { cls: 'elc-book-group' })
+      det.createEl('summary').createEl('span', { cls: 'elc-book-group-name', text: '语法笔记' })
+      det.createEl('div', { cls: 'elc-book-note', text: p2.text })
+    }
+
+    if (p3?.text) {
+      const sec = body.createEl('div', { cls: 'elc-book-sec' })
+      sec.createEl('div', { cls: 'elc-book-sec-title', text: '自测与追问' })
+      const ul = sec.createEl('div', { cls: 'elc-book-todo' })
+      for (const l of String(p3.text).split('\n')) {
+        const t = l.replace(/^\s*[-*]\s*/, '').trim()
+        if (!t) continue
+        ul.createEl('div', { cls: 'elc-book-todo-item', text: t })
+      }
+    }
+
+    if ((it.quiz || []).length) {
+      const sec = body.createEl('div', { cls: 'elc-book-sec' })
+      sec.createEl('div', { cls: 'elc-book-sec-title', text: `自测题 ${it.quiz.length}` })
+      const picked = (this.bookPicked ||= {})
+      for (const q of it.quiz) {
+        const qc = sec.createEl('div', { cls: 'elc-book-q' })
+        qc.createEl('div', { cls: 'elc-book-q-text', text: q.question || '' })
+        const opts = qc.createEl('div', { cls: 'elc-book-opts' })
+        const done = picked[q.id]
+        for (const o of q.options || []) {
+          const b = opts.createEl('button', { cls: 'elc-book-opt', text: o })
+          if (done) {
+            if (o === q.answer) b.addClass('is-right')
+            else if (o === done) b.addClass('is-wrong')
+          }
+          b.onclick = () => {
+            if (picked[q.id]) return
+            picked[q.id] = o
+            for (const el of Array.from(opts.children)) {
+              if (el.textContent === q.answer) el.addClass('is-right')
+              else if (el.textContent === o) el.addClass('is-wrong')
+            }
+            if (q.analysis) qc.createEl('div', { cls: 'elc-book-qa', text: q.analysis })
+          }
+        }
+      }
+    }
+
+    const foot = body.createEl('div', { cls: 'elc-book-foot' })
+    const learn = foot.createEl('button', {
+      cls: 'elc-btn' + (learned ? ' is-on' : ''),
+      text: learned ? '✓ 已学完这句' : '学完这句',
+    })
+    learn.onclick = async () => {
+      await this.plugin.setBookLearned(it, !learned)
+      const nx = items[idx + 1]
+      if (!learned && nx) this.openBook(nx)
+      else this.render()
+    }
+    if (idx < items.length - 1) {
+      const nb = foot.createEl('button', { cls: 'elc-btn', text: '下一句 ›' })
+      nb.onclick = () => this.openBook(items[idx + 1])
+    }
+
+    this.renderBookFloats(it)
   }
 
   async renderList(body, kind) {
@@ -4752,7 +6711,18 @@ class ElcView extends ItemView {
         if (c.sel) q.createEl('span', { cls: 'elc-qa-ref', text: `「${c.sel.slice(0, 26)}${c.sel.length > 26 ? '…' : ''}」` })
         q.createEl('span', { text: c.q })
         const a = item.createEl('div', { cls: 'elc-qa-a' })
-        if (c.err) a.createEl('div', { cls: 'elc-qa-err', text: `出错了：${c.err}` })
+        if (c.err) {
+          const row = a.createEl('div', { cls: 'elc-qa-errrow' })
+          row.createEl('div', { cls: 'elc-qa-err', text: `出错了：${c.err}` })
+          const again = row.createEl('button', { cls: 'elc-qa-retry', text: '重试' })
+          again.onclick = async (e) => {
+            e.stopPropagation()
+            if (again.disabled) return
+            again.disabled = true
+            txt(again, '重试中…')
+            await run(c)
+          }
+        }
         else if (!c.a) a.createEl('div', { cls: 'elc-qa-wait', text: '思考中…' })
         else MarkdownRenderer.render(this.app, c.a, a, it.path || '', this).catch(() => a.setText(c.a))
       }
@@ -4772,11 +6742,21 @@ class ElcView extends ItemView {
       if (this._qaDraft && this._qaDraft.key === draftKey) this._qaDraft = { key: draftKey, text: '' }
       this._qaSel = ''
       renderChip()
+      await run(entry)
+    }
+
+    // 一次问答的执行体：首问和「重试」都走这里，历史只算这一条之前的
+    const run = async (entry) => {
+      const list = this.qaThread(it)
+      const at = list.indexOf(entry)
+      const history = (at > 0 ? list.slice(0, at) : []).filter((h) => h && h.a)
+      entry.a = ''
+      entry.err = ''
       renderThread()
       send.disabled = true
       txt(state, '思考中…')
       try {
-        entry.a = await this.plugin.quickAsk(it, q, { selection: entry.sel, history: list.slice(0, -1) })
+        entry.a = await this.plugin.quickAsk(it, entry.q, { selection: entry.sel, history })
         txt(state, '')
       } catch (e) {
         entry.err = String((e && e.message) || e)
@@ -4871,6 +6851,11 @@ class ElcView extends ItemView {
       clearTimeout(timer)
       if (dirty) flush()
     })
+    // 切到下一句 / 关面板时，removal 不一定触发 blur，这里留一个手动冲刷的口子
+    this._notesFlush = () => {
+      clearTimeout(timer)
+      return dirty ? flush() : Promise.resolve()
+    }
   }
 
   async renderLearnBlock(body, it) {
@@ -5054,7 +7039,9 @@ class ElcView extends ItemView {
         c.onclick = () =>
           mode === 'due'
             ? this.startEntrySession(row.item)
-            : this.openItem(row.item.type === 'listening' ? 'listening' : 'reading', row.item)
+            : this.isBookItem(row.item)
+              ? this.openBook(row.item)
+              : this.openItem(row.item.type === 'listening' ? 'listening' : 'reading', row.item)
       }
     }
 
@@ -5273,7 +7260,7 @@ class ElcView extends ItemView {
     })
     // 发音：选择题的词就在题面上，直接听；拼写题答完才给（否则等于报答案）
     if (q.word && (q.kind === 'mc' || s.answered)) {
-      const sb = tagRow.createEl('button', { cls: 'elc-q-speak', text: '🔊' })
+      const sb = tagRow.createEl('button', { cls: 'elc-q-speak', text: '播放' })
       const voice = this.spokenVoiceName()
       sb.title = `听「${q.word}」${voice ? ` · ${voice}` : ''}`
       sb.onclick = (e) => {
@@ -5571,15 +7558,19 @@ class ElcView extends ItemView {
     const again = acts.createEl('button', { cls: 'elc-btn', text: '再练一轮' })
     // 已答过的今天默认不再出，这里显式要求整篇重练
     again.onclick = () => this.startEntrySession(s.item, { again: true })
-    const done = acts.createEl('button', { cls: 'elc-btn is-on', text: '回到复习' })
+    const done = acts.createEl('button', {
+      cls: 'elc-btn is-on',
+      text: this.isBookItem(s.item) ? '回到百句' : '回到复习',
+    })
     done.onclick = () => {
       this.session = null
-      this.go('review')
+      this.go(this.isBookItem(s.item) ? 'book' : 'review')
     }
     const open = acts.createEl('button', { cls: 'elc-btn', text: '看原文' })
     open.onclick = () => {
       this.session = null
-      this.openItem(s.item.type === 'listening' ? 'listening' : 'reading', s.item)
+      if (this.isBookItem(s.item)) this.openBook(s.item)
+      else this.openItem(s.item.type === 'listening' ? 'listening' : 'reading', s.item)
     }
   }
 
@@ -5746,8 +7737,13 @@ class ElcView extends ItemView {
     const open = acts.createEl('button', { cls: 'elc-btn', text: '看原文' })
     open.onclick = () => {
       this.session = null
-      this.openItem(s.item.type === 'listening' ? 'listening' : 'reading', s.item)
+      if (this.isBookItem(s.item)) this.openBook(s.item)
+      else this.openItem(s.item.type === 'listening' ? 'listening' : 'reading', s.item)
     }
+  }
+
+  isBookItem(item) {
+    return !!item && String(item.path || '').startsWith(`${this.plugin.bookRoot()}/`)
   }
 
   setFollow(on) {
@@ -6190,17 +8186,22 @@ class ElcSettingTab extends PluginSettingTab {
       .addButton((b) => b.setButtonText('查看全部提示词').onClick(() => new PromptCatalogModal(this.app).open()))
     new Setting(containerEl)
       .setName('服务商')
-      .setDesc('OpenRouter 可直接拉取当前免费模型；自定义填任意 OpenAI 兼容地址')
+      .setDesc('OpenRouter 可直接拉取当前免费模型；Agnes / Gemini 这类境外接口要在下面开代理')
       .addDropdown((d) =>
         d
           .addOption('zhipu', '智谱 BigModel')
-          .addOption('openrouter', 'OpenRouter')
+          .addOption('deepseek', 'DeepSeek')
+          .addOption('agnes', 'Agnes AI（需代理）')
+          .addOption('openrouter', 'OpenRouter（需代理）')
           .addOption('custom', '自定义（OpenAI 兼容）')
           .setValue(this.plugin.detectProvider())
           .onChange(async (v) => {
             this.plugin.settings.aiProvider = v
             const base = this.plugin.providerBase(v)
             if (base) this.plugin.settings.aiBase = base
+            const cur = (this.plugin.settings.aiModel || '').trim()
+            const dm = this.plugin.providerModel(v)
+            if (dm && (!cur || Object.values(PROVIDER_MODEL).includes(cur))) this.plugin.settings.aiModel = dm
             await this.plugin.saveSettings()
             this.display()
           }),
@@ -6314,6 +8315,54 @@ class ElcSettingTab extends PluginSettingTab {
             b.setDisabled(false)
             b.setButtonText('测试')
           }
+        })
+      })
+
+    containerEl.createEl('h3', { text: '网络代理（境外接口用）' })
+    containerEl.createEl('p', {
+      cls: 'setting-item-description',
+      text: '开启后 Obsidian 全局走代理（Agnes / Gemini / OpenRouter 在国内要它）；DeepSeek、智谱、有道词典已在白名单里直连。代理软件没开时所有请求都会失败。',
+    })
+    new Setting(containerEl)
+      .setName('使用代理')
+      .setDesc('打开即生效，关掉恢复系统代理设置')
+      .addToggle((t) =>
+        t.setValue(!!this.plugin.settings.proxyOn).onChange(async (v) => {
+          this.plugin.settings.proxyOn = v
+          await this.plugin.saveSettings()
+          await this.plugin.applyProxy(true)
+        }),
+      )
+    new Setting(containerEl)
+      .setName('代理协议')
+      .setDesc('Clash 混合端口一般是 HTTP；v2rayN / xray 的 10808 是 SOCKS5')
+      .addDropdown((d) =>
+        d
+          .addOption('http', 'HTTP')
+          .addOption('socks5', 'SOCKS5')
+          .setValue(this.plugin.settings.proxyScheme || 'http')
+          .onChange(async (v) => {
+            this.plugin.settings.proxyScheme = v
+            await this.plugin.saveSettings()
+            if (this.plugin.settings.proxyOn) await this.plugin.applyProxy(false)
+          }),
+      )
+    new Setting(containerEl)
+      .setName('代理地址')
+      .setDesc('只填 host:port 即可，例 127.0.0.1:7890（Clash）/ 127.0.0.1:10808（v2rayN）')
+      .addText((t) =>
+        t.setPlaceholder('127.0.0.1:7890').setValue(this.plugin.settings.proxyUrl || '').onChange(async (v) => {
+          this.plugin.settings.proxyUrl = v.trim()
+          await this.plugin.saveSettings()
+          if (this.plugin.settings.proxyOn) await this.plugin.applyProxy(false)
+        }),
+      )
+      .addButton((b) => {
+        b.setButtonText('应用')
+        b.onClick(async () => {
+          b.setDisabled(true)
+          await this.plugin.applyProxy(true)
+          b.setDisabled(false)
         })
       })
 

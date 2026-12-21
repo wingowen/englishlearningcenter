@@ -28,6 +28,7 @@ await build({
 fs.copyFileSync(path.join(HERE, 'manifest.json'), path.join(outDir, 'manifest.json'))
 fs.copyFileSync(path.join(HERE, 'styles.css'), path.join(outDir, 'styles.css'))
 fs.copyFileSync(path.join(HERE, 'asr-align.py'), path.join(outDir, 'asr-align.py'))
+fs.copyFileSync(path.join(HERE, 'asr-transcribe.py'), path.join(outDir, 'asr-transcribe.py'))
 fs.copyFileSync(path.join(HERE, 'tts-edge.py'), path.join(outDir, 'tts-edge.py'))
 
 // 让 Obsidian 首次打开就启用插件
